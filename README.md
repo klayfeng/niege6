@@ -31,6 +31,26 @@
 
 ---
 
+### 3. 已实现独立核心模块与单元测试（待真机联调切流）
+
+以下 9 个蓝图终极架构模块已完整写入源码并附带单元测试（均不引入新第三方依赖，保持 `--offline --locked` 兼容），当前以独立模块形态存在，待在真机 RTX 4060 Ti 上完成编译与逐项热路径切流验收：
+
+| 模块文件 | 对应蓝图能力 | 开关与验收说明 |
+| :--- | :--- | :--- |
+| `crates/victory-gpu/src/bindless_addr.rs` | SM 6.6 Bindless 2 指令 40 位段寻址（64 MiB 段表 + HLSL 读写辅助生成） | `VICTORY_BINDLESS_40BIT=1`；待替换 `memory.rs` 64 KiB 页目录 |
+| `crates/victory-gpu/src/compute_detile.rs` | GPU Compute 8×8 Morton 微瓦片解平铺 HLSL 着色器与 Dispatch 计算 | `VICTORY_GPU_DETILE=1`；待替换 CPU 侧 `victory-formats` 解平铺 |
+| `crates/victory-gpu/src/dxr_bvh.rs` | DXR 1.1 硬件光追能力探测（`OPTIONS5`）与 TLAS 实例描述符转换 | `VICTORY_DXR_HW=1`；待对接主机 BLAS/TLAS 构建命令 |
+| `crates/victory-gpu/src/pipeline/isolated_worker.rs` | 多进程隔离 PSO 编译器协调器（4 秒看门狗 + 持久化 `quarantined_pipelines.txt`） | `VICTORY_ISOLATED_PSO=1`；待接入 `pipeline/make.rs` 编译入口 |
+| `crates/victory-gpu/src/pipeline_stages.rs` | 四阶段有界队列帧管线抽象（`CommandDecoder` / `ResidencyPlanner` / `AsyncPsoCompiler` / `PresentPacer`） | `VICTORY_STAGE_PIPELINE=1`；用于渐进拆解单体 `host.rs` |
+| `crates/victory-gpu/src/ui_matrix.rs` | 16:9 / 21:9 / 32:9 / 16:10 暂停地图居中与光标逆向命中坐标修正 | `VICTORY_UI_RECTIFY=1`；待真机挂钩游戏 UI 光标输入 |
+| `crates/victory-hle/src/modules/cold_compress.rs` | 零依赖纯 Rust 内存内冷页 LZ/RLE 压缩引擎与 `ColdPageStore` | `VICTORY_COLD_COMPRESS=1`；待接入 `xmem.rs` VEH 冷页换出/恢复 |
+| `crates/victory-hle/src/modules/audio_bus.rs` | 多总线 SHAPE 音频软件混音器（Master / Dialogue / CommsRadio 带通滤波 / SFX + 软限幅） | `VICTORY_AUDIO_BUS=1`；待对接 `audio.rs` SHAPE 流图路由 |
+| `crates/victory-loader/src/sim_clock.rs` | 动态低帧物理子步时钟（防止 <15 FPS 慢动作与 >30 FPS 加速） | `VICTORY_SIM_SUBSTEP=1`；待替换 `frame_rate.rs` 固定步长补丁 |
+
+### 4. 后续真机切流路线图（不混写）
+1. **第一步（真机基线编译）**：在 Windows RTX 4060 Ti 机器上执行下方全量单元测试与 Release 编译，确认当前主路径（第 1、2 节）零报错、零回归。
+2. **第二步（按需切流）**：结合 `-Monitor` 生成的 `report-*.md` 真机瓶颈，按顺序把第 3 节中对应的独立模块（如 `compute_detile`、`isolated_worker`、`bindless_addr`、`audio_bus`）接入 `host.rs` / `xmem.rs` / `audio.rs` 热路径并做同场景 A/B 对比。
+
 ## 二、环境准备与编译教程（Windows）
 
 ### 1. 安装编译工具（仅首次）
@@ -52,7 +72,9 @@ git clone https://github.com/klayfeng/niege6.git
 cd niege6
 
 # 运行显存压力治理与动态 Mip-0 单元测试
-cargo test -p victory-gpu --lib -- residency::tests tiles::tests::adaptive_grant
+cargo test -p victory-gpu --lib -- residency::tests tiles::tests::adaptive_grant bindless_addr::tests compute_detile::tests dxr_bvh::tests pipeline::isolated_worker::tests pipeline_stages::tests ui_matrix::tests
+cargo test -p victory-hle --lib -- modules::cold_compress::tests modules::audio_bus::tests
+cargo test -p victory-loader --lib -- sim_clock::tests
 
 # 编译 Release 可执行文件
 cargo build --release -p victory

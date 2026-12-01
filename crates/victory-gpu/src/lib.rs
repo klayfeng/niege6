@@ -17,6 +17,12 @@
 
 #[cfg(windows)]
 mod ahead;
+pub mod bindless_addr;
+pub mod compute_detile;
+#[cfg(windows)]
+pub mod dxr_bvh;
+pub mod pipeline_stages;
+pub mod ui_matrix;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;

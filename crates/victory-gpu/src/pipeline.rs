@@ -814,7 +814,8 @@ static FUNCTIONS: Table<24> = {
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
-pub mod known;
+pub pub mod isolated_worker;
+mod known;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
