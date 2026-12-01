@@ -717,7 +717,21 @@ pub fn emit(
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        // `VICTORY_WAVE_WIDE=safe`: generalize wave32 widening to any 64-thread single-console-wave
+        // compute shader except known TDR-prone `ptfx_CS_lightAtlas` shaders (or digests listed in
+        // `VICTORY_WAVE_WIDE_DENY`), fixing `no wave32 lowering` draw drops without fragile allowlists.
+        let wide_safe = wide_option.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("safe"))
+            && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+            && !c.parts.iter().any(|part| part.data.windows(b"ptfx_CS_lightAtlas".len()).any(|w| w == b"ptfx_CS_lightAtlas"))
+            && !{
+                let deny = std::env::var("VICTORY_WAVE_WIDE_DENY").unwrap_or_default();
+                let hex = c.digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                deny.split(',').any(|d| {
+                    let d = d.trim();
+                    !d.is_empty() && hex.starts_with(&d.to_ascii_lowercase())
+                })
+            };
+        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1") || wide_safe;
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().

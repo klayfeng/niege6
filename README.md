@@ -20,6 +20,8 @@
 - **去海水方块（默认开启）**：自动屏蔽两个在 N 卡 Wave32 下会产生黑色方块瓦片的水体透射着色器（`5dc3b25986622949`、`6f225b641c5b0708`），同时水体场景每帧约省 15 ms GPU 时间（加 `-KeepWaterLight` 可恢复原版水体光）。
 - **防连片纯黑 / 乳白发雾**：显式锁定 `VICTORY_AMBIENT=0.9`、`VICTORY_AMBIENT_SPECULAR=1`（避免无光追室内/背光面死黑）与 `VICTORY_AMBIENT_AIR=1.5`、`VICTORY_EARLY_DEPTH=1`（抑制室内和远景大气散射发白）。
 - **提升远端场景清晰度**：默认使用 Series X 原生 1440p + DLSS Balanced，并在启动前自动备份 `settings.xml.orig`，向 `settings.xml` 写入 `anisotropicFiltering=16`、`lodScale=1.10/1.20`、`grassLod=1.0`、`motionBlur=false` 与 `maxTexUpgradesPerFrame=12`（加 `-StockGraphics` 可无损还原原版配置）。
+- **泛化安全 Wave32 宽化（`VICTORY_WAVE_WIDE=safe`）**（`crates/victory-shader/src/emit/mod.rs`）：不再依赖写死的 10 个着色器白名单，自动对所有 64 线程单波 Compute Shader 启用安全 Wave32 宽化（自动排除易触发 TDR 的 `ptfx_CS_lightAtlas` 及 `VICTORY_WAVE_WIDE_DENY` 列表），根治 `no wave32 lowering` 丢绘制问题。
+- **Streamline RAII 退出析构守卫**（`crates/victory-gpu/src/streamline.rs`、`apps/victory/src/run.rs`）：进程退出前通过幂等守卫强制顺序释放交换链并调用 `slShutdown`，根治开启 DLSS 帧生成后退出游戏时的 `0xC0000409` 崩溃。
 - **HDR 防“闪光弹”白屏钳位**（`crates/victory-gpu/src/ambient.rs`）：在环境光探针累加前增加单通道 `min(c, 32.0)` 钳位，防止半精度单通道极端高光尖峰污染探针导致开车 10 秒白屏或室内过曝白块。
 - **N 卡动态描述符池扩容**（`crates/victory-gpu/src/descriptor/host.rs`）：将 100 万视图上限下的默认动态槽位从 `393,216` 扩至 **`458,752`**（仍保留 54 万+ 标题槽位），减少密集街区与远景建筑丢绘制。
 - **500 Hz 低延迟输入 + 1024 缓冲队列防吃键**（`crates/victory-hle/src/modules/gameinput.rs`）：轮询间隔从 8 ms（125 Hz）降至可配 **`2 ms`（500 Hz，`VICTORY_INPUT_POLL_MS`）**，历史队列扩至 `1024`，低帧卡顿时绝不丢失按键与闪避操作。

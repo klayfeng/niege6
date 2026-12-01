@@ -126,6 +126,13 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     let available = victory_hle::streamline::init(&asked);
+    struct StreamlineExitGuard;
+    impl Drop for StreamlineExitGuard {
+        fn drop(&mut self) {
+            victory_hle::streamline::shutdown_on_exit();
+        }
+    }
+    let _streamline_guard = StreamlineExitGuard;
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.

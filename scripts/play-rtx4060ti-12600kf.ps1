@@ -136,9 +136,10 @@ $tuned = @{
     VICTORY_AMBIENT_AIR          = '1.5'
     VICTORY_AMBIENT_SPECULAR     = '1'
     VICTORY_EARLY_DEPTH          = '1'
-    # 8. M3-M5 upgrades: 500 Hz low-latency input + expanded NVIDIA dynamic descriptor slots (458,752)
+    # 8. M3-M5 upgrades: 500 Hz low-latency input, 458k NVIDIA dynamic slots, generalized safe Wave32 widening
     VICTORY_INPUT_POLL_MS        = '2'
     VICTORY_DYNAMIC_SLOTS        = '458752'
+    VICTORY_WAVE_WIDE            = 'safe'
     # 9. Keep compute wait intact so character faces never break
     VICTORY_COMPUTE_WAIT_MS      = '5000'
 }

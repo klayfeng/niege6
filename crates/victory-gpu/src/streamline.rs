@@ -1854,8 +1854,37 @@ static CHECK_DEVICE: AtomicBool = AtomicBool::new(false);
 /// its swap chain still up; with it the exit code is 0 (2026-11-27, SDK
 /// 2.14.16). Nothing of Streamline is called afterwards.
 /// `VICTORY_CHECK_TEARDOWN=0`: left out.
+/// Idempotent Streamline teardown guard for normal game exit, preventing the
+/// 0xC0000409 fast-fail crash when DLSS Frame Generation's swap chain is still live.
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+pub fn shutdown_on_exit() {
+    if SHUTDOWN_DONE.swap(true, AcqRel) {
+        return;
+    }
+    if std::env::var("VICTORY_STREAMLINE_TEARDOWN").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let Some(sl) = SL.get() else { return };
+    if let Some(host) = crate::host::host_made() {
+        resizing();
+        host.drop_presenter();
+    }
+    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
+        ready.store(false, Release);
+    }
+    *lock(&SUBMITTED) = None;
+    lock(&HUD_SUBMITTED).clear();
+    // SAFETY: Streamline was initialized; no further calls occur after exit teardown.
+    let code = unsafe { (sl.shutdown)() };
+    tracing::info!(result = abi::result_name(code), code, "Streamline shut down cleanly on exit");
+}
+
 fn shut_down() -> Option<String> {
     if !CHECK_DEVICE.load(Relaxed) || std::env::var("VICTORY_CHECK_TEARDOWN").is_ok_and(|v| v.trim() == "0") {
+        return None;
+    }
+    if SHUTDOWN_DONE.swap(true, AcqRel) {
         return None;
     }
     let (sl, host) = (SL.get()?, crate::host::host()?);
