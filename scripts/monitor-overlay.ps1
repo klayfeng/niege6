@@ -244,6 +244,26 @@ $state = [ordered]@{
     CpuPrepCount         = 0
     MaxDroppedNoPipeline = 0
     LastTileNoHeapCount  = 0
+    LightFpsSum          = 0.0
+    LightFpsCount        = 0
+    LightFpsMax          = 0.0
+    MedFpsSum            = 0.0
+    MedFpsCount          = 0
+    HeavyFpsSum          = 0.0
+    HeavyFpsCount        = 0
+    HeavyFpsMin          = 999.0
+    SubmitMsSum          = 0.0
+    SubmitMsCount        = 0
+    SubmitMsMax          = 0.0
+    PresentWaitSum       = 0.0
+    PresentWaitCount     = 0
+    PresentWaitMax       = 0.0
+    CompareSum           = 0.0
+    CompareCount         = 0
+    CompareMax           = 0
+    PortRegions          = 0
+    PortMiB              = 0
+    PortPlaced           = 0
     StutterCount         = 0
     BlackScreenEvents    = 0
     WhiteScreenEvents    = 0
@@ -510,6 +530,23 @@ function Tail-VictoryLog {
                         $state.LatestCpuPrepText = "{0:N1}ms" -f $cpuPrep
                     }
                 }
+                if ($clean -match '(\d+)\s+draws/frame') {
+                    $df = [int]$Matches[1]
+                    if ($fps -gt 0.5 -and $fps -lt 500 -and $df -gt 16) {
+                        if ($df -lt 4000) {
+                            $state.LightFpsSum += $fps
+                            $state.LightFpsCount++
+                            if ($fps -gt $state.LightFpsMax) { $state.LightFpsMax = $fps }
+                        } elseif ($df -le 7000) {
+                            $state.MedFpsSum += $fps
+                            $state.MedFpsCount++
+                        } else {
+                            $state.HeavyFpsSum += $fps
+                            $state.HeavyFpsCount++
+                            if ($fps -lt $state.HeavyFpsMin) { $state.HeavyFpsMin = $fps }
+                        }
+                    }
+                }
                 if ($clean -match 'dropped\s+(\d+)\s+without a host pipeline') {
                     $dropN = [int]$Matches[1]
                     if ($dropN -gt $state.MaxDroppedNoPipeline) { $state.MaxDroppedNoPipeline = $dropN }
@@ -519,6 +556,29 @@ function Tail-VictoryLog {
                 $ms = [double]$Matches[1]
                 if ($ms -gt $state.MaxFrameMs -and $ms -lt 30000) { $state.MaxFrameMs = $ms }
                 if ($ms -ge 65.0) { $state.StutterCount++ }
+            }
+
+            # Track submitting thread, present wait, GPU compare passes, and Zero-Shadow hit stats
+            if ($clean -match 'that thread worked\s+(\d+(?:\.\d+)?)\s+ms') {
+                $sm = [double]$Matches[1]
+                $state.SubmitMsSum += $sm
+                $state.SubmitMsCount++
+                if ($sm -gt $state.SubmitMsMax) { $state.SubmitMsMax = $sm }
+                if ($clean -match '(\d+(?:\.\d+)?)\s+ms at presents') {
+                    $pw = [double]$Matches[1]
+                    $state.PresentWaitSum += $pw
+                    $state.PresentWaitCount++
+                    if ($pw -gt $state.PresentWaitMax) { $state.PresentWaitMax = $pw }
+                }
+            } elseif ($clean -match ',\s*(\d+)\s+compare passes;') {
+                $cp = [int]$Matches[1]
+                $state.CompareSum += $cp
+                $state.CompareCount++
+                if ($cp -gt $state.CompareMax) { $state.CompareMax = $cp }
+            } elseif ($clean -match 'renderer port 1[^:]*:\s*(\d+)\s+regions[^(]*\((\d+)\s+MB\),\s*(\d+)\s+title buffers') {
+                $state.PortRegions = [int]$Matches[1]
+                $state.PortMiB = [int]$Matches[2]
+                $state.PortPlaced = [int]$Matches[3]
             }
 
             $isWarnOrErr = $clean -match '\s(WARN|ERROR)\s'
@@ -636,6 +696,19 @@ function Write-FinalReport {
     $md.Add("| 显卡 VRAM 峰值 / 总量 | $($state.PeakVramMiB) MiB / $($state.TotalVramMiB) MiB |")
     $md.Add("| 最高 GPU 温度 | $($state.MaxGpuTempC) C |")
     $md.Add("| victory.exe 峰值物理内存 / 提交内存 | $($state.PeakRamMiB) MiB / $($state.PeakCommitMiB) MiB |")
+    if ($state.LightFpsCount -gt 0) { $lightStr = "{0:N1} avg / {1:N1} max ({2} 采样)" -f ($state.LightFpsSum / $state.LightFpsCount), $state.LightFpsMax, $state.LightFpsCount } else { $lightStr = 'N/A' }
+    if ($state.MedFpsCount -gt 0) { $medStr = "{0:N1} avg ({1} 采样)" -f ($state.MedFpsSum / $state.MedFpsCount), $state.MedFpsCount } else { $medStr = 'N/A' }
+    if ($state.HeavyFpsCount -gt 0) { $heavyStr = "{0:N1} avg / {1:N1} min ({2} 采样)" -f ($state.HeavyFpsSum / $state.HeavyFpsCount), $state.HeavyFpsMin, $state.HeavyFpsCount } else { $heavyStr = 'N/A' }
+    if ($state.SubmitMsCount -gt 0) { $subStr = "{0:N1} ms avg / {1:N1} ms max" -f ($state.SubmitMsSum / $state.SubmitMsCount), $state.SubmitMsMax } else { $subStr = 'N/A' }
+    if ($state.PresentWaitCount -gt 0) { $pwStr = "{0:N1} ms avg / {1:N1} ms max" -f ($state.PresentWaitSum / $state.PresentWaitCount), $state.PresentWaitMax } else { $pwStr = 'N/A' }
+    if ($state.CompareCount -gt 0) { $cmpStr = "{0:N0} avg / {1} max" -f ($state.CompareSum / $state.CompareCount), $state.CompareMax } else { $cmpStr = 'N/A' }
+    $md.Add("| 轻场景 (<4k draws) FPS | $lightStr |")
+    $md.Add("| 中等场景 (4k-7k draws) FPS | $medStr |")
+    $md.Add("| 重场景 (>7k draws) FPS | $heavyStr |")
+    $md.Add("| 提交线程耗时 (queue::behind) | $subStr |")
+    $md.Add("| 主线程 Present 等待耗时 | $pwStr |")
+    $md.Add("| GPU Compare Passes / 帧 | $cmpStr |")
+    $md.Add("| Zero-Shadow 挂载 (32/64-bit) | $($state.PortRegions) regions / $($state.PortMiB) MB / $($state.PortPlaced) buffers |")
     $md.Add("")
     $md.Add("## 2. 自动捕获的真实异常汇总")
     $md.Add("| 问题类别 | 次数 |")

@@ -191,7 +191,11 @@ pub extern "system" fn XMemVirtualAlloc(
     // (the game asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
-    if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
+    if !at.is_null()
+        && kind & MEM_COMMIT == 0
+        && ((constrained && flags & ADDRESS_32BIT != 0)
+            || (port_64bit() && flags & GRAPHICS != 0 && size >= PAGE && size <= (512 << 20)))
+    {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
@@ -1184,6 +1188,11 @@ pub(crate) fn lift_thread() {
 /// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
 fn port_on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+fn port_64bit() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| port_on() && std::env::var("VICTORY_PORT_64BIT").is_ok_and(|v| v.trim() == "1"));
     *ON
 }
 

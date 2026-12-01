@@ -78,6 +78,27 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_PORT_64BIT=1`: extends Zero-Shadow in-place mapping beyond the 4 GiB
+/// 32-bit heap to 64-bit dynamic/medium graphics buffers (<= 4 MiB), eliminating
+/// shadow copies, Write-Watch refreshes, and GPU compare passes on thousands of
+/// per-frame buffers while keeping giant (> 4 MiB) static meshes in fast local VRAM.
+pub(crate) fn on_64bit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var("VICTORY_PORT_64BIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn limit_64bit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_PORT_64BIT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2048)
+            .clamp(256, 8192)
+            << 20
+    })
+}
+
 /// A stretch of title memory opened as a heap through a view of ours.
 struct Region {
     start: u64,
@@ -105,7 +126,18 @@ static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    if !on() || len == 0 {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    if end <= LOW {
+        return true;
+    }
+    // 64-bit Zero-Shadow: port dynamic/medium buffers (<= 4 MiB) in place while leaving
+    // giant (> 4 MiB) read-heavy static meshes in local VRAM.
+    on_64bit() && len <= (4 << 20)
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
@@ -176,13 +208,16 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.
     let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
-    if first < LOW && first + bytes > LOW {
+    if !on_64bit() && first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
     }
     if bytes > MOST {
         // Only what was asked for.
         offset += at - first;
         (first, bytes) = (at, end - at);
+    }
+    if first >= LOW && STATS[1].load(Ordering::Relaxed).saturating_add(bytes) > limit_64bit() + (256 << 20) {
+        return Err((3, "64-bit zero-shadow working-set ceiling reached".to_owned()));
     }
     if bytes > MOST {
         return Err((3, format!("{bytes:#x} bytes, over the most of a region")));

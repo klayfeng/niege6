@@ -3523,30 +3523,37 @@ impl<'a> Lower<'a> {
         // branch: the notes lie in the PC's memory, and a store there with
         // every node of every ray would be most of what a trace does.
         let zero = k(self, 0);
-        let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
-        if let Some(g) = guard {
-            missing = self.s.m.bin(c, Bin::And, missing, g);
+        // `VICTORY_FAST_MEMORY=1`: omit the divergent SLOT_FAULTS PCIe-store & URem branch
+        // on every 40-bit global load/store (missing pages still bind null slot 0 cleanly),
+        // slashing branch divergence and VGPR pressure on GPU-bound NVIDIA Wave32 shaders.
+        static FAST_MEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fast_mem = *FAST_MEM.get_or_init(|| std::env::var("VICTORY_FAST_MEMORY").is_ok_and(|v| v.trim() == "1"));
+        if !fast_mem {
+            let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+            if let Some(g) = guard {
+                missing = self.s.m.bin(c, Bin::And, missing, g);
+            }
+            let places = k(self, MEMORY_FAULTS - 1);
+            let faults = self.s.root_uav_handle(SLOT_FAULTS);
+            let noting = self.begin_guarded(Some(missing));
+            let c = self.cur;
+            let place = self.s.m.bin(c, Bin::URem, page, places);
+            let one = k(self, 1);
+            let place = self.s.m.bin(c, Bin::Add, place, one);
+            let k2 = k(self, 2);
+            let place = self.s.m.bin(c, Bin::Shl, place, k2);
+            let void = self.s.t.void;
+            let mask = self.s.m.i8(1);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, place, iu, page, iu, iu, iu, mask, align],
+            );
+            self.end_guarded(noting, &[]);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let noting = self.begin_guarded(Some(missing));
-        let c = self.cur;
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
-        );
-        self.end_guarded(noting, &[]);
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
         let copy = if store {

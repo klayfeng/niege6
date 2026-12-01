@@ -137,6 +137,8 @@ $tuned = @{
     VICTORY_TEXTURE_ROOM_PERCENT = $texRoomPct
     # 6. Phase 2 Zero-Shadow Unified Backing (32 GB RAM)
     VICTORY_PORT_CONSTANTS       = $zsOn
+    VICTORY_PORT_64BIT           = $zsOn
+    VICTORY_FAST_MEMORY          = '1'
     VICTORY_XMEM_COMMIT_SECTIONS = $zsOn
     VICTORY_ZERO_SHADOW          = $zsOn
     VICTORY_WC_BAR               = $zsOn
