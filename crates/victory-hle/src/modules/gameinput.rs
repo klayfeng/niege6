@@ -61,9 +61,21 @@ const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
-/// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 256;
-const POLL: Duration = Duration::from_millis(8);
+/// Readings kept per device for next/previous lookups (1024 prevents dropped inputs during frame hitches).
+const HISTORY: usize = 1024;
+
+/// Host input polling interval (`VICTORY_INPUT_POLL_MS`, default 2 ms = 500 Hz, clamped 1..=16 ms).
+fn poll_interval() -> Duration {
+    static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let ms = std::env::var("VICTORY_INPUT_POLL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2)
+            .clamp(1, 16);
+        Duration::from_millis(ms)
+    })
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -604,7 +616,7 @@ impl Hub {
         hub.poll();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(poll_interval());
                 hub.poll();
             }
         });

@@ -2277,7 +2277,7 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
 fn capped_dynamic(null: u32) -> u32 {
     static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse().ok()));
-    (asked.unwrap_or(DYNAMIC + (DYNAMIC >> 1)).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
+    (asked.unwrap_or(DYNAMIC + (DYNAMIC >> 1) + (DYNAMIC >> 2)).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
 }
 
 fn constant_host_and_holds() -> Option<(&'static crate::host::Host, bool)> {

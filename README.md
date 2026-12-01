@@ -20,6 +20,10 @@
 - **去海水方块（默认开启）**：自动屏蔽两个在 N 卡 Wave32 下会产生黑色方块瓦片的水体透射着色器（`5dc3b25986622949`、`6f225b641c5b0708`），同时水体场景每帧约省 15 ms GPU 时间（加 `-KeepWaterLight` 可恢复原版水体光）。
 - **防连片纯黑 / 乳白发雾**：显式锁定 `VICTORY_AMBIENT=0.9`、`VICTORY_AMBIENT_SPECULAR=1`（避免无光追室内/背光面死黑）与 `VICTORY_AMBIENT_AIR=1.5`、`VICTORY_EARLY_DEPTH=1`（抑制室内和远景大气散射发白）。
 - **提升远端场景清晰度**：默认使用 Series X 原生 1440p + DLSS Balanced，并在启动前自动备份 `settings.xml.orig`，向 `settings.xml` 写入 `anisotropicFiltering=16`、`lodScale=1.10/1.20`、`grassLod=1.0`、`motionBlur=false` 与 `maxTexUpgradesPerFrame=12`（加 `-StockGraphics` 可无损还原原版配置）。
+- **HDR 防“闪光弹”白屏钳位**（`crates/victory-gpu/src/ambient.rs`）：在环境光探针累加前增加单通道 `min(c, 32.0)` 钳位，防止半精度单通道极端高光尖峰污染探针导致开车 10 秒白屏或室内过曝白块。
+- **N 卡动态描述符池扩容**（`crates/victory-gpu/src/descriptor/host.rs`）：将 100 万视图上限下的默认动态槽位从 `393,216` 扩至 **`458,752`**（仍保留 54 万+ 标题槽位），减少密集街区与远景建筑丢绘制。
+- **500 Hz 低延迟输入 + 1024 缓冲队列防吃键**（`crates/victory-hle/src/modules/gameinput.rs`）：轮询间隔从 8 ms（125 Hz）降至可配 **`2 ms`（500 Hz，`VICTORY_INPUT_POLL_MS`）**，历史队列扩至 `1024`，低帧卡顿时绝不丢失按键与闪避操作。
+- **DLSS 沙盒预检 + Windows 10 自动补齐 Agility SDK**（`scripts/play-rtx4060ti-12600kf.ps1`）：开启 DLSS 启动前自动跑一次 `victory.exe upscaler-check --device`，失败则自动平滑降级关闭 DLSS 而不闪退（`-SkipPreflight` 可跳过）；检测到 Windows 10 缺少 `D3D12Core.dll` 时自动调用 `get-d3d12.ps1` 补全。
 - **8 GB / 16 GB 显存自动识别 + 12600KF 混合核配比 + 32 GB 纯内存策略**：自动识别 RTX 4060 Ti 显存容量调整 `VICTORY_LEVELS_MIN_KB`、`VICTORY_TEXTURE_MAX` 与 `VICTORY_BUFFERS_AHEAD`；将热路径翻译线程设为 `6`（吃满 6 个 P 核）、辅助线程降优先级放至 E 核；32 GB 内存下强制关闭磁盘换页（`VICTORY_FILE_PHYSICAL=0`、`VICTORY_RESIDENCY_LIMITED=0`）。
 
 ---

@@ -23,6 +23,7 @@ param(
     [switch]$KeepWaterLight,
     [switch]$StockGraphics,
     [switch]$Monitor,
+    [switch]$SkipPreflight,
     [switch]$SeriesS,
     [ValidateRange(0, 1000)][int]$Fps = 0,
     [switch]$PrepareOnly,
@@ -66,7 +67,37 @@ if (Test-Path -LiteralPath $dataDir) {
     }
 }
 
+# Windows 10 compatibility check: ensure D3D12 Agility SDK (D3D12Core.dll) is present beside victory.exe.
+$repoRoot = Split-Path $PSScriptRoot -Parent
+$binDir = Join-Path $repoRoot (if ($Build -eq 'diag') { 'target\diag' } else { 'target\release' })
+$victoryBin = Join-Path $binDir 'victory.exe'
+if ([Environment]::OSVersion.Version.Build -lt 22000 -and (Test-Path -LiteralPath $binDir)) {
+    $d3d12Core = Join-Path $binDir 'D3D12\D3D12Core.dll'
+    if (-not (Test-Path -LiteralPath $d3d12Core)) {
+        Write-Warning "[foxhound-rtx4060ti] Windows 10 detected without D3D12 Agility SDK ($d3d12Core). Fetching automatically..."
+        try {
+            & (Join-Path $PSScriptRoot 'get-d3d12.ps1') -Dir $binDir
+        } catch {
+            Write-Warning "[foxhound-rtx4060ti] Agility SDK download failed ($($_.Exception.Message)). Run .\scripts\get-d3d12.ps1 -Dir '$binDir' manually."
+        }
+    }
+}
+
 $useFg = (-not $NoFrameGen) -and ($Dlss -ne 'off')
+
+# Sandboxed DLSS/Streamline preflight probe (prevents startup crash when Streamline DLLs are missing or refused).
+if (-not $SkipPreflight -and -not $PrepareOnly -and $Dlss -ne 'off' -and (Test-Path -LiteralPath $victoryBin)) {
+    try {
+        $probe = Start-Process -FilePath $victoryBin -ArgumentList @('upscaler-check', '--device') -NoNewWindow -Wait -PassThru -ErrorAction Stop
+        if ($probe.ExitCode -ne 0) {
+            Write-Warning "[foxhound-rtx4060ti] DLSS preflight check failed (exit $($probe.ExitCode)); automatically falling back to Dlss=off & FrameGen=off so the game still starts cleanly."
+            $Dlss = 'off'
+            $useFg = $false
+        }
+    } catch {
+        Write-Warning "[foxhound-rtx4060ti] DLSS preflight probe could not run ($($_.Exception.Message)); continuing with requested settings."
+    }
+}
 $guardMb = if ($useFg) { '640' } elseif ($Dlss -ne 'off') { '384' } else { '0' }
 $leaveOut = if ($KeepWaterLight) {
     '02384a60fda6f2d0,731a39171b568298'
@@ -105,7 +136,10 @@ $tuned = @{
     VICTORY_AMBIENT_AIR          = '1.5'
     VICTORY_AMBIENT_SPECULAR     = '1'
     VICTORY_EARLY_DEPTH          = '1'
-    # 8. Keep compute wait intact so character faces never break
+    # 8. M3-M5 upgrades: 500 Hz low-latency input + expanded NVIDIA dynamic descriptor slots (458,752)
+    VICTORY_INPUT_POLL_MS        = '2'
+    VICTORY_DYNAMIC_SLOTS        = '458752'
+    # 9. Keep compute wait intact so character faces never break
     VICTORY_COMPUTE_WAIT_MS      = '5000'
 }
 
