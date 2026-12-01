@@ -1,29 +1,32 @@
 //! Buffers of 64 KiB made ahead of the title's need for them.
 //!
 //! Every title buffer gets a copy of the host's, rounded up to 64 KiB, and with
-//! `VICTORY_CARD_BUFFERS` a second one in the card's memory. Making one pair takes about
-//! 0.8 ms (two committed resources, each waited for until its memory is there), and the title
-//! asks for thousands in the frame a scene starts in: the first frame with a 3D scene of a new
-//! game made 3,450 of them and stood for 2.8 s of its 4 s over them alone (run full1,
-//! 2026-11-27, RTX 4070 SUPER + Ryzen 7 7800X3D), and while a scene streams in about a
-//! thousand a second are made by the threads a frame waits for.
+//! `VICTORY_CARD_BUFFERS` a second one in the card's memory. Creating them one by
+//! one with `CreateCommittedResource` costs ~0.8 ms per pair on NVIDIA GPUs (2.8 s
+//! stall on 3,450 buffers at scene start).
 //!
-//! A thread of low priority makes them while the title shows its logos and keeps some in
-//! store afterwards (`VICTORY_BUFFERS_AHEAD=<n>`: that many at first, at most 1024 kept
-//! afterwards; default 4096; `0`: none, every buffer is made when it is asked for, as before).
-//! A buffer taken from here is what [`crate::host::Host::shared_buffer`] or
-//! [`crate::host::Host::uav_buffer`] would have made then: new, zeroed, its memory there.
+//! By default (`VICTORY_AHEAD_SLAB=1`), this module allocates 16 MiB `ID3D12Heap`
+//! slabs (256 x 64 KiB) via `CreateHeap` + `CreatePlacedResource`, replacing
+//! thousands of WDDM kernel allocations with a handful of contiguous slabs.
+//! Set `VICTORY_AHEAD_SLAB=0` to revert to individual committed buffers for A/B tests.
+//!
+//! A thread of low priority fills the store while the title shows its logos and
+//! keeps some in store afterwards (`VICTORY_BUFFERS_AHEAD=<n>`: that many at first,
+//! at most 1024 kept afterwards; default 4096; `0`: disabled).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
 
 /// The size of the buffers made ahead: what a title buffer of up to 64 KiB is rounded to.
 pub(crate) const SIZE: u64 = 1 << 16;
 
 /// Kept in store once the first lot is made.
 const KEPT: usize = 1024;
+
+/// Number of 64 KiB buffers packed into each 16 MiB slab heap.
+const SLAB_COUNT: usize = 256;
 
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);
@@ -37,8 +40,15 @@ struct Card(ID3D12Resource);
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Card {}
 
+/// Keeps backing slab heaps alive for the lifetime of any placed buffers carved out of them.
+struct SlabHeap(#[allow(dead_code)] ID3D12Heap);
+
+// SAFETY: D3D12 heap objects are free-threaded.
+unsafe impl Send for SlabHeap {}
+
 static SHARED: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
 static CARD: Mutex<Vec<Card>> = Mutex::new(Vec::new());
+static SLAB_HEAPS: Mutex<Vec<SlabHeap>> = Mutex::new(Vec::new());
 /// Whether the title's buffers get a side in the card's memory (seen by `crate::shadow`).
 static CARD_WANTED: AtomicBool = AtomicBool::new(false);
 /// Taken from the store: buffers the CPU maps, buffers on the card.
@@ -51,15 +61,13 @@ fn first() -> usize {
     })
 }
 
+fn use_slabs() -> bool {
+    static SLAB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SLAB.get_or_init(|| std::env::var_os("VICTORY_AHEAD_SLAB").is_none_or(|v| v != "0"))
+}
+
 /// Starts the thread that makes the buffers, once. Called when the first title buffer of any
-/// size gets a copy in the card's memory ([`want_card`]), which is in a run's first second:
-/// the store is full long before the first frame with a scene (started at the first buffer of
-/// [`SIZE`], as until run v1q of 2026-11-27, it was 46 s into the run and 2 s before that
-/// frame: 1,806 of its 3,674 buffers were still made when asked for).
-///
-/// Not at the first buffer of ours of any kind: the tools make such buffers too, and `victory
-/// warm` starts a process for every 40 pipelines. With 4,096 buffers made in each of them it
-/// compiled 18 pipelines a second in place of 350 (2026-11-27, 88,604 pipelines).
+/// size gets a copy in the card's memory ([`want_card`]), which is in a run's first second.
 pub(crate) fn start() {
     if first() == 0 {
         return;
@@ -108,7 +116,6 @@ fn fill() {
         // SAFETY: this thread's own priority.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     }
-    // (The first buffer may be asked for while the host is still being set up.)
     let mut waited = 0;
     let host = loop {
         if let Some(host) = crate::host::host() {
@@ -121,24 +128,31 @@ fn fill() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     let began = std::time::Instant::now();
+    let slabs = use_slabs();
     let mut want = first();
     let mut said = false;
     loop {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
-        // On the card only while it has room to spare: a store there must not take what
-        // textures need (seven tenths of the budget; the title's own copies stop at eight).
+        let batch_shared = if slabs { (want.saturating_sub(shared)).min(SLAB_COUNT) } else { 1 };
+        let batch_card = if slabs { (want.saturating_sub(card)).min(SLAB_COUNT) } else { 1 };
+        // On the card only while VRAM is not pressured and has room to spare (<= 70% of guarded budget).
+        let card_bytes = SIZE * batch_card.max(1) as u64;
         let card_room = card_wanted
-            && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+            && !crate::residency::vram_pressured()
+            && host.video_memory().is_none_or(|[budget, used, ..]| used + card_bytes <= budget / 100 * 70);
         let (more_shared, more_card) = (shared < want, card < want && card_room);
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;
+                let slab_heaps = SLAB_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).len();
                 tracing::info!(
-                    "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
-                     the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} are kept",
+                    "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}, slab={}, heaps={}): {} the CPU maps, {} on the card, \
+                     in store {:.1} s after the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} are kept",
                     first(),
+                    slabs,
+                    slab_heaps,
                     shared,
                     card,
                     began.elapsed().as_secs_f64(),
@@ -151,15 +165,31 @@ fn fill() {
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
         }
-        if more_shared
-            && let Some((buffer, data)) = host.shared_buffer_now(SIZE)
-        {
-            SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
+        if more_shared {
+            if slabs && batch_shared > 1
+                && let Some((heap, buffers)) = host.shared_buffer_slab(batch_shared)
+            {
+                SLAB_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).push(SlabHeap(heap));
+                let mut pool = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                for (buffer, data) in buffers {
+                    pool.push(Shared(buffer, data as usize));
+                }
+            } else if let Some((buffer, data)) = host.shared_buffer_now(SIZE) {
+                SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
+            }
         }
-        if more_card
-            && let Some(buffer) = host.uav_buffer(SIZE)
-        {
-            CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
+        if more_card {
+            if slabs && batch_card > 1
+                && let Some((heap, buffers)) = host.uav_buffer_slab(batch_card)
+            {
+                SLAB_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).push(SlabHeap(heap));
+                let mut pool = CARD.lock().unwrap_or_else(|e| e.into_inner());
+                for buffer in buffers {
+                    pool.push(Card(buffer));
+                }
+            } else if let Some(buffer) = host.uav_buffer(SIZE) {
+                CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
+            }
         }
     }
 }

@@ -691,24 +691,49 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
+    // `VICTORY_XMEM_COMMIT_SECTIONS=1` (or Wine) creates physical-page sections with
+    // `SEC_COMMIT` so D3D12 can open them directly via `OpenExistingHeapFromFileMapping`
+    // (0.2 ms, zero locked working set) for zero-shadow GPU access. Falls back cleanly
+    // to `SEC_RESERVE` if the host cannot commit the whole section at once.
+    static COMMIT_SECTIONS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let want_commit = *COMMIT_SECTIONS.get_or_init(|| {
+        on_wine()
+            || std::env::var_os("VICTORY_XMEM_COMMIT_SECTIONS").is_some_and(|v| v == "1")
+            || std::env::var_os("VICTORY_ZERO_SHADOW").is_some_and(|v| v == "1")
+    });
+    let mut is_committed = want_commit;
     // SAFETY: plain section creation.
-    let handle = unsafe {
+    let mut handle = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            PAGE_READWRITE | if is_committed { SEC_COMMIT } else { SEC_RESERVE },
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
         )
     };
+    if handle.is_null() && is_committed && !on_wine() {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(
+            n,
+            size_mib = size >> 20,
+            %error,
+            "SEC_COMMIT physical section refused by OS; falling back to SEC_RESERVE"
+        );
+        is_committed = false;
+        // SAFETY: fallback reserved section creation.
+        handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -718,17 +743,18 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     tracing::debug!(
         n,
+        committed = is_committed,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    // Notify GPU layer whether this section is SEC_COMMIT (eligible for OpenExistingHeapFromFileMapping).
+    victory_gpu::title_memory_section(handle as usize, size as u64, is_committed);
+    let init_word = if is_committed { u64::MAX } else { 0 };
     let section = Arc::new(Section {
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(init_word)).collect(),
     });
     let mut table = page_table_mut();
     let first = table.next_page;

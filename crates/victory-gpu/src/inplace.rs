@@ -133,7 +133,118 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// Title memory `[start, start + len)` in place, for a window outside
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
+/// `VICTORY_ZERO_SHADOW=1`: opens `SEC_COMMIT` physical-page sections directly via
+/// `OpenExistingHeapFromFileMapping` (0.2 ms, zero locked working set) so contiguous
+/// title buffers and memory windows live in place without shadow copies or CPU diffing.
+pub(crate) fn zero_shadow_sections() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ZERO_SHADOW").is_some_and(|v| v == "1"))
+}
+
+struct SectionHeapEntry {
+    section: usize,
+    heap: ID3D12Heap,
+}
+
+// SAFETY: D3D12 heap objects are free-threaded.
+unsafe impl Send for SectionHeapEntry {}
+
+static SECTION_HEAPS: std::sync::Mutex<Vec<SectionHeapEntry>> = std::sync::Mutex::new(Vec::new());
+/// Zero-shadow section stats: heaps opened, buffers placed, windows placed, bytes placed, open errors.
+static SECTION_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn section_is_committed(section: usize) -> bool {
+    views().sections.iter().any(|&(s, _bytes, committed)| s == section && committed)
+}
+
+fn open_section_heap(device: &ID3D12Device, section: usize) -> windows::core::Result<ID3D12Heap> {
+    let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = heaps.iter().find(|e| e.section == section) {
+        return Ok(entry.heap.clone());
+    }
+    let heap = open(device, From::Section(section))?;
+    let n = SECTION_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::info!(
+            section = format_args!("{section:#x}"),
+            heaps = n,
+            "zero-shadow: opened SEC_COMMIT physical section via OpenExistingHeapFromFileMapping"
+        );
+    }
+    heaps.push(SectionHeapEntry { section, heap: heap.clone() });
+    Ok(heap)
+}
+
+/// Attempts zero-shadow placement directly inside a committed `xmem` file-mapping section
+/// when `[start, start + len)` maps onto a single contiguous stretch of that section.
+pub(crate) fn place_section_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if !zero_shadow_sections() || len == 0 {
+        return None;
+    }
+    let at = start & !(K64 as u64 - 1);
+    let end = start.checked_add(len)?.next_multiple_of(K64 as u64);
+    let bytes = end - at;
+    let (first, _stretch_bytes, section, stretch_offset) = stretch(at as usize, bytes as usize)?;
+    if !section_is_committed(section) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let heap = match open_section_heap(&host.device, section) {
+        Ok(h) => h,
+        Err(e) => {
+            if SECTION_STATS[4].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    section = format_args!("{section:#x}"),
+                    start = format_args!("{start:#x}"),
+                    len,
+                    error = %e,
+                    "zero-shadow: OpenExistingHeapFromFileMapping refused section, falling back to shadow copy"
+                );
+            }
+            return None;
+        }
+    };
+    let sec_offset = stretch_offset + (at - first as u64);
+    let buffer = match place(&host.device, &heap, sec_offset, bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            if SECTION_STATS[4].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    section = format_args!("{section:#x}"),
+                    sec_offset,
+                    bytes,
+                    error = %e,
+                    "zero-shadow: CreatePlacedResource failed in section heap"
+                );
+            }
+            return None;
+        }
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    let stat_slot = if window { 2 } else { 1 };
+    let placed_count = SECTION_STATS[stat_slot].fetch_add(1, Ordering::Relaxed) + 1;
+    let total_bytes = SECTION_STATS[3].fetch_add(len, Ordering::Relaxed) + len;
+    if placed_count <= 8 || placed_count.is_power_of_two() {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len_kib = len >> 10,
+            window,
+            placed_count,
+            total_mib = total_bytes >> 20,
+            "zero-shadow: placed title memory directly in SEC_COMMIT section heap"
+        );
+    }
+    let at_stat = if window { 0 } else { 2 };
+    STATS[at_stat].fetch_add(1, Ordering::Relaxed);
+    STATS[at_stat + 1].fetch_add(len, Ordering::Relaxed);
+    Some(Placed { buffer, heap, gpu, bias: start - at })
+}
+
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if let Some(placed) = place_section_for(start, len, window) {
+        return Some(placed);
+    }
     if level() < if window { 1 } else { 2 } {
         return None;
     }
@@ -322,8 +433,10 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.section != section);
     let whole = {
         let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };

@@ -120,6 +120,34 @@ pub(crate) fn floor() -> u64 {
     *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
 }
 
+/// `VICTORY_ADAPTIVE_MIPS`: when on (default whenever `VICTORY_LEVELS_ON_DEMAND=1`; `0` disables),
+/// withholds Mip 0 (~75% of texture VRAM) under VRAM pressure while still mapping Mip 1+ and the
+/// mip tail so textures stay visible and sharp without spilling into PCIe shared memory.
+pub(crate) fn adaptive_mips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ADAPTIVE_MIPS").is_none_or(|v| v != "0"))
+}
+
+/// Computes which mip levels should receive tiles on an upload:
+/// - Healthy VRAM (`room && !vram_pressured`): grant all `held | card` levels (full Mip 0).
+/// - Under VRAM pressure (`vram_pressured` or `!room`): withhold Mip 0 on multi-mip textures
+///   when lower mips are held, still granting Mip 1+ and the mip tail so no texture turns black.
+fn adaptive_grant_mask(held: u32, card: u32, levels: u32, room: bool, vram_pressured: bool, adaptive: bool) -> u32 {
+    let named = held | card;
+    if !adaptive {
+        return if room { named } else { card };
+    }
+    if room && !vram_pressured {
+        named
+    } else if levels > 1 && (held & !1u32) != 0 {
+        (held & !1u32) | card
+    } else if room {
+        named
+    } else {
+        card
+    }
+}
+
 /// The bytes of the tiles given to textures now: the card's memory they
 /// hold (`resource.rs` `room` counts it with the other host copies).
 pub(crate) fn given_total() -> u64 {
@@ -160,6 +188,12 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     let index = match found {
         Some(index) => index,
         None => {
+            // Under VRAM pressure, avoid growing a brand-new 64 MiB heap for large Mip-0
+            // allocations; still allow small mip-tail allocations (<= 4 tiles = 256 KiB) so
+            // textures never turn black.
+            if adaptive_mips() && count > 4 && crate::residency::vram_pressured() {
+                return None;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: u64::from(HEAP_TILES) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -378,7 +412,17 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // Under VRAM pressure with adaptive mips, withhold Mip 0 (~75% VRAM) while still
+        // mapping Mip 1+ and the mip tail so textures stay crisp without PCIe spill.
+        let grant = adaptive_grant_mask(
+            held,
+            card,
+            self.levels,
+            room,
+            crate::residency::vram_pressured(),
+            adaptive_mips(),
+        );
+        let changed = self.give_locked(&mut given, queue, device, texture, named, grant);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -1470,6 +1514,19 @@ void look() {
             s[3] >> 20,
             s[8]
         );
+    }
+
+    #[test]
+    fn adaptive_grant_withholds_mip0_under_pressure_but_keeps_mip_tail() {
+        // Healthy VRAM: full mip chain including Mip 0 (bit 0).
+        assert_eq!(adaptive_grant_mask(0b1111, 0, 4, true, false, true), 0b1111);
+        // Under VRAM pressure: withhold Mip 0, keep Mip 1..3 + card-written levels.
+        assert_eq!(adaptive_grant_mask(0b1111, 0b0000, 4, true, true, true), 0b1110);
+        assert_eq!(adaptive_grant_mask(0b1111, 0b0001, 4, false, true, true), 0b1111);
+        // Even when `!room`, still grant Mip 1..3 so texture never turns black.
+        assert_eq!(adaptive_grant_mask(0b1111, 0, 4, false, false, true), 0b1110);
+        // Disabled adaptive mode preserves legacy behavior.
+        assert_eq!(adaptive_grant_mask(0b1111, 0, 4, false, true, false), 0);
     }
 
     #[test]

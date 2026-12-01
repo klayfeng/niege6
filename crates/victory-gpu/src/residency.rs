@@ -6,6 +6,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static VRAM_PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -118,6 +119,19 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// Hysteresis for local VRAM pressure and PCIe shared-memory spill detection.
+/// Protects 8-12 GB RTX cards from hitting NVIDIA's PCIe shared-memory cliff.
+fn next_vram_pressure(was: bool, local_budget: u64, local_used: u64, shared_used: u64) -> bool {
+    if local_budget == 0 {
+        return false;
+    }
+    if was {
+        local_used >= local_budget * 74 / 100 || shared_used >= 1024 * MIB
+    } else {
+        local_used >= local_budget * 82 / 100 || shared_used >= 1536 * MIB
+    }
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
@@ -143,6 +157,31 @@ pub(crate) fn refresh() {
             tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
         }
     }
+    if let Some([local_budget, local_used, _shared_budget, shared_used]) =
+        crate::host::host_made().and_then(|h| h.video_memory())
+    {
+        let was_vram = VRAM_PRESSURED.load(Ordering::Relaxed);
+        let now_vram = next_vram_pressure(was_vram, local_budget, local_used, shared_used);
+        if now_vram != was_vram {
+            VRAM_PRESSURED.store(now_vram, Ordering::Relaxed);
+            if now_vram {
+                tracing::warn!(
+                    frame = crate::frame::current(),
+                    local_used_mib = local_used >> 20,
+                    local_budget_mib = local_budget >> 20,
+                    shared_used_mib = shared_used >> 20,
+                    "VRAM pressure or PCIe shared-memory spill detected: throttling speculative texture/buffer work"
+                );
+            } else {
+                tracing::info!(
+                    local_used_mib = local_used >> 20,
+                    local_budget_mib = local_budget >> 20,
+                    shared_used_mib = shared_used >> 20,
+                    "VRAM pressure cleared"
+                );
+            }
+        }
+    }
 }
 
 pub(crate) fn headroom() -> Option<u64> {
@@ -150,8 +189,12 @@ pub(crate) fn headroom() -> Option<u64> {
     (bytes != u64::MAX).then_some(bytes)
 }
 
+pub(crate) fn vram_pressured() -> bool {
+    VRAM_PRESSURED.load(Ordering::Relaxed)
+}
+
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || VRAM_PRESSURED.load(Ordering::Relaxed)
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
@@ -212,5 +255,18 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn vram_pressure_tracks_local_ratio_and_shared_spill() {
+        let budget = 8 * GIB;
+        assert!(!next_vram_pressure(false, budget, 6 * GIB, 512 * MIB));
+        // Enters at >= 82% local budget or >= 1.5 GiB shared spill
+        assert!(next_vram_pressure(false, budget, budget * 83 / 100, 256 * MIB));
+        assert!(next_vram_pressure(false, budget, 4 * GIB, 1536 * MIB));
+        // Hysteresis holds until < 74% local AND < 1 GiB shared
+        assert!(next_vram_pressure(true, budget, budget * 76 / 100, 256 * MIB));
+        assert!(next_vram_pressure(true, budget, 4 * GIB, 1024 * MIB));
+        assert!(!next_vram_pressure(true, budget, budget * 70 / 100, 512 * MIB));
     }
 }

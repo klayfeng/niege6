@@ -203,14 +203,15 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
     const NORMAL_MS: u64 = 5_000;
     const MODERATE_MS: u64 = 2_500;
     const HIGH_MS: u64 = 1_000;
-    let Some([budget, used, ..]) = video_memory else {
+    let Some([budget, used, _shared_budget, shared_used]) = video_memory else {
         return NORMAL_MS;
     };
     if budget == 0 {
         return NORMAL_MS;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    if used_pct >= 85 {
+    // React immediately if NVIDIA WDDM has spilled >= 1.5 GiB into PCIe shared memory.
+    if used_pct >= 85 || shared_used >= (1536u64 << 20) {
         HIGH_MS
     } else if used_pct >= 75 {
         MODERATE_MS
@@ -1005,6 +1006,30 @@ fn vram_budget_cap() -> Option<u64> {
         let mb = mb.max(2048);
         tracing::info!(mb, "the card's memory: no more than this is taken as the budget (VICTORY_VRAM_BUDGET_MB)");
         Some(mb << 20)
+    })
+}
+
+/// Local VRAM reserved for NVIDIA Streamline (DLSS Super Resolution, Frame Generation, Reflex)
+/// so texture/buffer pools stay strictly inside local L1 VRAM on 8-12 GB RTX GPUs instead of
+/// spilling into PCIe shared memory (`VICTORY_DLSS_VRAM_GUARD_MB`; 0 disables).
+fn dlss_vram_guard_bytes() -> u64 {
+    static GUARD: OnceLock<u64> = OnceLock::new();
+    *GUARD.get_or_init(|| {
+        let mb = if let Ok(v) = std::env::var("VICTORY_DLSS_VRAM_GUARD_MB")
+            && let Ok(parsed) = v.trim().parse::<u64>()
+        {
+            parsed.min(4096)
+        } else if std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1") {
+            640
+        } else if std::env::var_os("VICTORY_DLSS").is_some_and(|v| v == "1") {
+            384
+        } else {
+            0
+        };
+        if mb > 0 {
+            tracing::info!(mb, "reserving local VRAM guard band for DLSS/Streamline (VICTORY_DLSS_VRAM_GUARD_MB)");
+        }
+        mb << 20
     })
 }
 
@@ -11901,8 +11926,9 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
-        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        // Reserve local VRAM guard band for NVIDIA DLSS/FrameGen, then apply explicit cap.
+        let guarded = own.Budget.saturating_sub(dlss_vram_guard_bytes()).max(own.Budget.min(1024u64 << 20));
+        let budget = vram_budget_cap().map_or(guarded, |cap| guarded.min(cap));
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
@@ -12019,6 +12045,150 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Allocates `count` 64 KiB CPU-mapped write-back buffers as placed resources inside a single
+    /// `ID3D12Heap` slab, avoiding per-buffer `CreateCommittedResource` kernel stalls on NVIDIA.
+    pub(crate) fn shared_buffer_slab(&self, count: usize) -> Option<(ID3D12Heap, Vec<(ID3D12Resource, *mut u8)>)> {
+        let count = count.max(1);
+        let slab_bytes = crate::ahead::SIZE * count as u64;
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: slab_bytes,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation and residency sync.
+        if let Err(e) = unsafe { self.device.CreateHeap(&heap_desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, slab_bytes, "no shared buffer slab heap");
+            return None;
+        }
+        let heap = heap?;
+        if let Err(e) = resident(&self.device, &heap).and_then(|()| mapped(&self.device)) {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, slab_bytes, "shared buffer slab heap not resident");
+            return None;
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: crate::ahead::SIZE,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let offset = crate::ahead::SIZE * i as u64;
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: non-overlapping 64 KiB aligned slice in the resident slab heap.
+            let made = unsafe {
+                self.device
+                    .CreatePlacedResource(&heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        b.Map(0, None, Some(&mut data))
+                    })
+            };
+            match made {
+                Ok(()) => {
+                    if let Some(b) = buffer {
+                        #[cfg(feature = "diagnostics")]
+                        crate::book::made(&b, || "a shared buffer (slab)".into());
+                        out.push((b, data.cast()));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, i, "placed shared buffer failed in slab");
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            return None;
+        }
+        MADE[2].fetch_add(out.len() as u64, Ordering::Relaxed);
+        MADE[3].fetch_add(crate::ahead::SIZE * out.len() as u64, Ordering::Relaxed);
+        Some((heap, out))
+    }
+
+    /// Allocates `count` 64 KiB device-local UAV buffers as placed resources inside a single
+    /// `ID3D12Heap` VRAM slab, avoiding per-buffer `CreateCommittedResource` stalls on NVIDIA.
+    pub(crate) fn uav_buffer_slab(&self, count: usize) -> Option<(ID3D12Heap, Vec<ID3D12Resource>)> {
+        let count = count.max(1);
+        let slab_bytes = crate::ahead::SIZE * count as u64;
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: slab_bytes,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain VRAM heap creation and residency sync.
+        if let Err(e) = unsafe { self.device.CreateHeap(&heap_desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, slab_bytes, "no uav buffer slab heap");
+            return None;
+        }
+        let heap = heap?;
+        if let Err(e) = resident(&self.device, &heap).and_then(|()| mapped(&self.device)) {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, slab_bytes, "uav buffer slab heap not resident");
+            return None;
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: crate::ahead::SIZE,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let offset = crate::ahead::SIZE * i as u64;
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: non-overlapping 64 KiB aligned slice in the resident VRAM slab heap.
+            let made = unsafe {
+                self.device.CreatePlacedResource(&heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+            };
+            match made {
+                Ok(()) => {
+                    if let Some(b) = buffer {
+                        #[cfg(feature = "diagnostics")]
+                        crate::book::made(&b, || "an unordered access buffer (slab)".into());
+                        out.push(b);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, i, "placed uav buffer failed in slab");
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            return None;
+        }
+        MADE[4].fetch_add(out.len() as u64, Ordering::Relaxed);
+        MADE[5].fetch_add(crate::ahead::SIZE * out.len() as u64, Ordering::Relaxed);
+        Some((heap, out))
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
