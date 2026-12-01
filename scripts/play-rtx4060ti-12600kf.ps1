@@ -1,14 +1,18 @@
 # Tuned launcher wrapper for NVIDIA RTX 4060 Ti (8 GB or 16 GB) + Intel i5-12600KF (6P+4E / 16T) + 32 GB RAM.
 # Auto-detects 8 GB vs 16 GB VRAM on the RTX 4060 Ti and configures:
-#   - 16 MiB Placed-Resource Slab allocator (VICTORY_AHEAD_SLAB=1) to eliminate NVIDIA CreateCommittedResource stalls
-#   - NVIDIA Streamline DLSS Super Resolution + DLSS Frame Generation (with local VRAM guard band)
-#   - Hybrid 12600KF thread sizing (6 P-core thin threads + below-normal helpers parked onto the 4 E-cores)
-#   - 32 GB RAM full in-memory mode (VICTORY_RESIDENCY_LIMITED=0, never pages physical memory to NVMe)
+#   - Phase 1: 16 MiB Placed-Resource Slab allocator (VICTORY_AHEAD_SLAB=1) + DLSS/FG VRAM guard band
+#   - Phase 2: Zero-Shadow SEC_COMMIT physical sections + OpenExistingHeapFromFileMapping + ReBAR WC_BAR
+#   - Phase 3: Sparse Texture Residency + Adaptive Mip-0 withholding under VRAM pressure
+#   - NVIDIA Visual Fixes:
+#       * Removes Wave32 blocky water patches (5dc3b25986622949, 6f225b641c5b0708; use -KeepWaterLight to re-enable)
+#       * Prevents solid black indoor/shadow patches (VICTORY_AMBIENT=0.9, VICTORY_AMBIENT_SPECULAR=1)
+#       * Prevents milky/white air-scattering washout (VICTORY_AMBIENT_AIR=1.5, VICTORY_EARLY_DEPTH=1)
+#       * Boosts distant scene clarity via settings.xml (16x AF, lodScale=1.15, grassLod=1.0, motionBlur=false)
 #
 # Usage:
 #   .\scripts\play-rtx4060ti-12600kf.ps1 -Exe 'D:\Games\MyCopy'
-#   .\scripts\play-rtx4060ti-12600kf.ps1 -Exe 'D:\Games\MyCopy' -Dlss quality -NoFrameGen
-#   .\scripts\play-rtx4060ti-12600kf.ps1 -Exe 'D:\Games\MyCopy' -Res 1440 -PrepareOnly
+#   .\scripts\play-rtx4060ti-12600kf.ps1 -Exe 'D:\Games\MyCopy' -Dlss quality -KeepWaterLight
+#   .\scripts\play-rtx4060ti-12600kf.ps1 -Exe 'D:\Games\MyCopy' -NoZeroShadow -StockGraphics
 param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
@@ -16,6 +20,8 @@ param(
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
     [switch]$NoFrameGen,
     [switch]$NoZeroShadow,
+    [switch]$KeepWaterLight,
+    [switch]$StockGraphics,
     [switch]$SeriesS,
     [ValidateRange(0, 1000)][int]$Fps = 0,
     [switch]$PrepareOnly,
@@ -34,53 +40,87 @@ Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-
     }
 }
 
+# Apply distant-LOD / 16x AF / motion-blur-off tuning to settings.xml (backs up settings.xml.orig once).
+$dataDir = if ($env:VICTORY_DATA_DIR) { $env:VICTORY_DATA_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\data' }
+if (Test-Path -LiteralPath $dataDir) {
+    $settingsFile = Get-ChildItem -LiteralPath $dataDir -Filter settings.xml -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.Directory.Name -eq 'settings' } | Select-Object -First 1
+    if ($settingsFile) {
+        $origFile = "$($settingsFile.FullName).orig"
+        if (-not (Test-Path -LiteralPath $origFile)) { Copy-Item -LiteralPath $settingsFile.FullName -Destination $origFile }
+        $xmlText = [IO.File]::ReadAllText($origFile)
+        if (-not $StockGraphics) {
+            $gfx = @{
+                lodScale               = if ($vramGB -ge 14) { '1.200000' } else { '1.100000' }
+                grassLod               = '1.000000'
+                anisotropicFiltering   = '16'
+                motionBlur             = 'false'
+                maxTexUpgradesPerFrame = '12'
+            }
+            foreach ($k in $gfx.Keys) {
+                $xmlText = [regex]::Replace($xmlText, "(<$k value=`")[^`"]*(`" />)", "`${1}$($gfx[$k])`${2}")
+            }
+        }
+        [IO.File]::WriteAllText($settingsFile.FullName, $xmlText, (New-Object System.Text.UTF8Encoding($false)))
+    }
+}
+
 $useFg = (-not $NoFrameGen) -and ($Dlss -ne 'off')
 $guardMb = if ($useFg) { '640' } elseif ($Dlss -ne 'off') { '384' } else { '0' }
+$leaveOut = if ($KeepWaterLight) {
+    '02384a60fda6f2d0,731a39171b568298'
+} else {
+    # Also exclude the two Wave32 tiled water-light shaders that produce black blocky patches on NVIDIA (+~15 ms GPU saved)
+    '02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708'
+}
 
 $tuned = @{
     # 1. NVIDIA Placed-Resource Slab allocator (16 MiB heaps instead of per-buffer CreateCommittedResource)
-    VICTORY_AHEAD_SLAB          = '1'
-    VICTORY_BUFFERS_AHEAD       = if ($vramGB -ge 14) { '4096' } else { '2048' }
+    VICTORY_AHEAD_SLAB           = '1'
+    VICTORY_BUFFERS_AHEAD        = if ($vramGB -ge 14) { '4096' } else { '2048' }
     # 2. Local VRAM guard band for DLSS-SR + DLSS-FG + Reflex
-    VICTORY_DLSS_VRAM_GUARD_MB  = $guardMb
+    VICTORY_DLSS_VRAM_GUARD_MB   = $guardMb
     # 3. 32 GB RAM: disable small-RAM throttling and never page physical memory to NVMe
-    VICTORY_RESIDENCY_LIMITED   = '0'
-    VICTORY_FILE_PHYSICAL       = '0'
+    VICTORY_RESIDENCY_LIMITED    = '0'
+    VICTORY_FILE_PHYSICAL        = '0'
     # 4. Intel i5-12600KF (6P + 4E = 16T): keep hot list-translation on 6 P-cores, helpers below-normal on E-cores
-    VICTORY_THIN_THREADS        = '6'
-    VICTORY_LAND_THREADS        = '2'
-    VICTORY_PIPELINE_WORKERS    = '4'
-    VICTORY_HELPER_PRIORITY     = '1'
-    # 5. Phase 3 Sparse Texture Residency & Adaptive Mip-0 Eviction:
-    #    - 8 GB RTX 4060 Ti: sparse tiled textures from 512 KiB up + adaptive Mip-0 withholding under pressure
-    #      (keeps Mip 1+ crisp and prevents PCIe shared-memory cliff, instead of hard blurring everything to 512px)
-    #    - 16 GB RTX 4060 Ti: sparse tiled textures from 1 MiB up + adaptive Mip-0 safety net
-    VICTORY_LEVELS_ON_DEMAND    = '1'
-    VICTORY_ADAPTIVE_MIPS       = '1'
-    VICTORY_LEVELS_MIN_KB       = if ($vramGB -ge 14) { '1024' } else { '512' }
-    VICTORY_TEXTURE_MAX         = if ($vramGB -ge 14) { '2048' } else { '1024' }
-    # 6. Phase 2 Zero-Shadow Unified Backing (32 GB RAM):
-    #    - SEC_COMMIT physical sections + OpenExistingHeapFromFileMapping (0.2 ms, 0 locked working set)
-    #    - Renderer Port #1 for 32-bit graphics heap + ReBAR GPU_UPLOAD for WriteCombined buffers (auto-probed)
+    VICTORY_THIN_THREADS         = '6'
+    VICTORY_LAND_THREADS         = '2'
+    VICTORY_PIPELINE_WORKERS     = '4'
+    VICTORY_HELPER_PRIORITY      = '1'
+    # 5. Phase 3 Sparse Texture Residency & Adaptive Mip-0 Eviction
+    VICTORY_LEVELS_ON_DEMAND     = '1'
+    VICTORY_ADAPTIVE_MIPS        = '1'
+    VICTORY_LEVELS_MIN_KB        = if ($vramGB -ge 14) { '1024' } else { '512' }
+    VICTORY_TEXTURE_MAX          = if ($vramGB -ge 14) { '2048' } else { '1024' }
+    # 6. Phase 2 Zero-Shadow Unified Backing (32 GB RAM)
     VICTORY_PORT_CONSTANTS       = if ($NoZeroShadow) { '0' } else { '1' }
     VICTORY_XMEM_COMMIT_SECTIONS = if ($NoZeroShadow) { '0' } else { '1' }
     VICTORY_ZERO_SHADOW          = if ($NoZeroShadow) { '0' } else { '1' }
     VICTORY_WC_BAR               = if ($NoZeroShadow) { '0' } else { '1' }
-    # 7. Keep compute wait intact so character faces never break
+    # 7. NVIDIA Visual Artifact Fixes (blocky water, solid black shadows, milky white indoor haze)
+    VICTORY_LEAVE_OUT            = $leaveOut
+    VICTORY_AMBIENT              = '0.9'
+    VICTORY_AMBIENT_AIR          = '1.5'
+    VICTORY_AMBIENT_SPECULAR     = '1'
+    VICTORY_EARLY_DEPTH          = '1'
+    # 8. Keep compute wait intact so character faces never break
     VICTORY_COMPUTE_WAIT_MS      = '5000'
 }
 
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 
 $zs = if ($NoZeroShadow) { 'Off' } else { 'On (SEC_COMMIT + FileMapping + WC_BAR)' }
-Write-Host "[foxhound-rtx4060ti] Detected NVIDIA VRAM: ${vramGB} GB | DLSS=$Dlss | FrameGen=$useFg | DLSS Guard=${guardMb} MB | Slab=On | ZeroShadow=$zs"
+$waterMode = if ($KeepWaterLight) { 'StockLight' } else { 'CleanWater (no blocky tiles)' }
+$gfxMode = if ($StockGraphics) { 'Stock' } else { 'CrispDistantLOD+16xAF' }
+Write-Host "[foxhound-rtx4060ti] VRAM=${vramGB}GB | DLSS=$Dlss | FG=$useFg | Guard=${guardMb}MB | ZeroShadow=$zs | Water=$waterMode | Gfx=$gfxMode"
 
 $argsHash = @{
-    Exe  = $Exe
+    Exe   = $Exe
     Build = $Build
-    Res  = $Res
-    Dlss = $Dlss
-    More = $tuned
+    Res   = $Res
+    Dlss  = $Dlss
+    More  = $tuned
 }
 if ($useFg)       { $argsHash.FrameGen    = $true }
 if ($SeriesS)     { $argsHash.SeriesS     = $true }
