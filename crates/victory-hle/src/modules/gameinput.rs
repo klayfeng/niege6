@@ -615,6 +615,15 @@ impl Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
         std::thread::spawn(move || {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                // SAFETY: raising the lightweight input poll thread prevents dropped button presses
+                // and mouse-look stutters when CPU cores are saturated by shader compilation.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            }
             loop {
                 std::thread::sleep(poll_interval());
                 hub.poll();

@@ -140,6 +140,8 @@ $tuned = @{
     VICTORY_INPUT_POLL_MS        = '2'
     VICTORY_DYNAMIC_SLOTS        = '458752'
     VICTORY_WAVE_WIDE            = 'safe'
+    # Cap mid-gameplay graphics PSO stalls at 24 ms (vs 500 ms default) while keeping screen/compute intact
+    VICTORY_PIPELINE_WAIT_MS     = '24'
     # 9. Keep compute wait intact so character faces never break
     VICTORY_COMPUTE_WAIT_MS      = '5000'
 }
