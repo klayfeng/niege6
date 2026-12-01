@@ -22,6 +22,7 @@ param(
     [switch]$NoZeroShadow,
     [switch]$KeepWaterLight,
     [switch]$StockGraphics,
+    [switch]$Monitor,
     [switch]$SeriesS,
     [ValidateRange(0, 1000)][int]$Fps = 0,
     [switch]$PrepareOnly,
@@ -127,5 +128,11 @@ if ($SeriesS)     { $argsHash.SeriesS     = $true }
 if ($Fps -gt 0)   { $argsHash.Fps         = $Fps }
 if ($PrepareOnly) { $argsHash.PrepareOnly = $true }
 if ($NoPrepare)   { $argsHash.NoPrepare   = $true }
+
+if ($Monitor -and -not $PrepareOnly) {
+    $monScript = Join-Path $PSScriptRoot 'monitor-overlay.ps1'
+    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$monScript`"")
+    Write-Host "[foxhound-rtx4060ti] Transparent click-through telemetry overlay started (F8: bookmark glitch, F9: stop & save report)"
+}
 
 & (Join-Path $PSScriptRoot 'play-foxhound.ps1') @argsHash
