@@ -50,7 +50,7 @@ if (Test-Path -LiteralPath $dataDir) {
         if (-not (Test-Path -LiteralPath $origFile)) { Copy-Item -LiteralPath $settingsFile.FullName -Destination $origFile }
         $xmlText = [IO.File]::ReadAllText($origFile)
         if (-not $StockGraphics) {
-            if ($vramGB -ge 14) { $lod = '1.350000'; $grass = '1.150000' } else { $lod = '1.100000'; $grass = '1.000000' }
+            if ($vramGB -ge 14) { $lod = '1.000000'; $grass = '0.850000' } else { $lod = '0.900000'; $grass = '0.750000' }
             $gfx = @{
                 lodScale               = $lod
                 grassLod               = $grass
@@ -135,6 +135,12 @@ $tuned = @{
     VICTORY_XMEM_COMMIT_SECTIONS = $zsOn
     VICTORY_ZERO_SHADOW          = $zsOn
     VICTORY_WC_BAR               = $zsOn
+    VICTORY_WC_BAR_MIN_KB        = '1024'
+    # 6b. GPU-bound throughput wins (now that Zero-Shadow 185MB cleared CPU bottleneck to ~21 ms):
+    #     - VICTORY_SEND_BAR=1: route drawing-queue upload copies over 16GB ReBAR (~5 ms pure GPU saved)
+    #     - VICTORY_INDIRECT_MERGE=1: batch consecutive identical ExecuteIndirect draws on dense scenes
+    VICTORY_SEND_BAR             = $zsOn
+    VICTORY_INDIRECT_MERGE       = '1'
     # 7. NVIDIA Visual Artifact Fixes (blocky water, solid black shadows, milky white indoor haze)
     VICTORY_LEAVE_OUT            = $leaveOut
     VICTORY_AMBIENT              = '0.8'
