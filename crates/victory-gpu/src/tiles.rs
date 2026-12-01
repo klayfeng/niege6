@@ -134,17 +134,15 @@ pub(crate) fn adaptive_mips() -> bool {
 ///   when lower mips are held, still granting Mip 1+ and the mip tail so no texture turns black.
 fn adaptive_grant_mask(held: u32, card: u32, levels: u32, room: bool, vram_pressured: bool, adaptive: bool) -> u32 {
     let named = held | card;
-    if !adaptive {
-        return if room { named } else { card };
+    if !room {
+        return card;
     }
-    if room && !vram_pressured {
+    if !adaptive || !vram_pressured {
         named
     } else if levels > 1 && (held & !1u32) != 0 {
         (held & !1u32) | card
-    } else if room {
-        named
     } else {
-        card
+        named
     }
 }
 
@@ -416,16 +414,14 @@ impl Tiled {
         // waiting: a write of the card's into no memory is lost.
         // Under VRAM pressure with adaptive mips, withhold Mip 0 (~75% VRAM) while still
         // mapping Mip 1+ and the mip tail so textures stay crisp without PCIe spill.
-        let grant = adaptive_grant_mask(
-            held,
-            card,
-            self.levels,
-            room,
-            crate::residency::vram_pressured(),
-            adaptive_mips(),
-        );
+        let vram_pressured = crate::residency::vram_pressured();
+        let adaptive = adaptive_mips();
+        let grant = adaptive_grant_mask(held, card, self.levels, room, vram_pressured, adaptive);
         let changed = self.give_locked(&mut given, queue, device, texture, named, grant);
-        let missing = self.without_locked(&given, named) != 0;
+        // When `room` is true and adaptive_mips intentionally withholds Mip 0 under VRAM pressure,
+        // check `grant` instead of `named` so we don't spam out-of-memory retries every frame.
+        let expected = if room && adaptive && vram_pressured { grant } else { named };
+        let missing = self.without_locked(&given, expected) != 0;
         (changed, missing)
     }
 

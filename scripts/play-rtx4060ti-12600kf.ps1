@@ -106,7 +106,7 @@ if ($KeepWaterLight) {
     $leaveOut = '02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708'
 }
 
-if ($vramGB -ge 14) { $bufsAhead = '2048'; $levelsMin = '1024'; $texRoomPct = '82' } else { $bufsAhead = '1536'; $levelsMin = '512'; $texRoomPct = '80' }
+if ($vramGB -ge 14) { $bufsAhead = '2048'; $levelsMin = '1024'; $texRoomPct = '92' } else { $bufsAhead = '1536'; $levelsMin = '512'; $texRoomPct = '88' }
 if ($NoZeroShadow) { $zsOn = '0' } else { $zsOn = '1' }
 
 $tuned = @{

@@ -403,7 +403,7 @@ function Inspect-GameFrame([IntPtr]$hwnd) {
         $winTitle = [FoxMonitor.Win32]::GetWindowTitle($hwnd)
         if ($winTitle -match '(\d+)\s+draws/frame') {
             $draws = [int]$Matches[1]
-            if ($draws -le 5) {
+            if ($draws -le 16) {
                 $state.BlackStreak = 0
                 $state.SameHashHits = 0
                 return
