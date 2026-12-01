@@ -47,9 +47,25 @@
 | `crates/victory-hle/src/modules/audio_bus.rs` | 多总线 SHAPE 音频软件混音器（Master / Dialogue / CommsRadio 带通滤波 / SFX + 软限幅） | `VICTORY_AUDIO_BUS=1`；待对接 `audio.rs` SHAPE 流图路由 |
 | `crates/victory-loader/src/sim_clock.rs` | 动态低帧物理子步时钟（防止 <15 FPS 慢动作与 >30 FPS 加速） | `VICTORY_SIM_SUBSTEP=1`；待替换 `frame_rate.rs` 固定步长补丁 |
 
-### 4. 后续真机切流路线图（不混写）
-1. **第一步（真机基线编译）**：在 Windows RTX 4060 Ti 机器上执行下方全量单元测试与 Release 编译，确认当前主路径（第 1、2 节）零报错、零回归。
-2. **第二步（按需切流）**：结合 `-Monitor` 生成的 `report-*.md` 真机瓶颈，按顺序把第 3 节中对应的独立模块（如 `compute_detile`、`isolated_worker`、`bindless_addr`、`audio_bus`）接入 `host.rs` / `xmem.rs` / `audio.rs` 热路径并做同场景 A/B 对比。
+### 4. 尚未完全落地的 11 项改造核账与后续接力清单（透明留档，便于继续改造）
+
+为避免文档与实际代码脱节，以下逐项记录目前**尚未切入运行热路径或尚未底层根治**的 11 项工作、已有前置代码及后续在 Windows 真机上的具体切流入口：
+
+| # | 项目 | 当前真实状态 | 已有前置代码 | 后续继续改造的具体切流入口 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | **海水方块底层修复** | 仅靠参数屏蔽，未底层根治 | `scripts/play-rtx4060ti-12600kf.ps1` 默认用 `VICTORY_LEAVE_OUT` 屏蔽 `5dc3b25986622949`、`6f225b641c5b0708` | 在 `crates/victory-shader/src/emit/lower.rs` 与 `mod.rs` 中追踪这 2 个水体 Tile Compute Shader 在 Wave32 下的跨半波 LDS 同步语义并修复，恢复青绿水体透射光 |
+| 2 | **动态描述符槽 2M+ 扩容** | 仅在 1M 内扩至 `458,752` | `crates/victory-gpu/src/descriptor/host.rs`（`capped_dynamic`） | N 卡 D3D12 单 Shader-Visible 堆硬上限为 `1,000,000`；后续需在 `descriptor/host.rs` 实现多堆分页切换（Multi-Heap Paging）与按 Draw 自动 `SetDescriptorHeaps` |
+| 3 | **NPC / 电话 / 电台无声** | 混音器已写，未接 SHAPE 流图 | `crates/victory-hle/src/modules/audio_bus.rs` + `audio.rs` XMA 线程 `ABOVE_NORMAL` | 在 `crates/victory-hle/src/modules/audio.rs` 解析主机 SHAPE EQ / 滤波器 / flowgraph 上下文，将其输出路由接入 `AudioBusMixer::mix_voice()` 再送入 WASAPI |
+| 4 | **低帧物理慢动作** | 动态时钟已写，未挂钩主循环 | `crates/victory-loader/src/sim_clock.rs`（`SimClock`） | 在 `crates/victory-loader/src/frame_rate.rs` 基础上逆向挂钩主循环 `delta_time` 累加器，接入 `SimClock::advance()` 实现 <15 FPS 自动物理子步拆分 |
+| 5 | **SM 6.6 Bindless 2 指令 40 位寻址** | 段表与 HLSL 已写，未改 DXIL 发射器 | `crates/victory-gpu/src/bindless_addr.rs`（`SegmentTable`） | 修改 `crates/victory-shader/src/emit/` 的 40 位内存加载/存储发射器，将 `SLOT_MEMORY` 切到 `ResourceDescriptorHeap[base + (addr >> 26)]`，逐步下线 `memory.rs` 64 KiB 页目录 |
+| 6 | **GPU Compute 解平铺 & BCPack** | 解平铺 HLSL 已写，未替换 CPU；BCPack 未上 GPU | `crates/victory-gpu/src/compute_detile.rs`（`DETILE_HLSL`） | 编译 `DETILE_HLSL` 为内嵌 Compute PSO 并在 `crates/victory-gpu/src/texture.rs` 上传阶段替换 CPU 解平铺；随后将 `victory-formats/src/bcpack.rs` 字典解码迁至 Compute Shader |
+| 7 | **拆解 11,000 行单体 `host.rs`** | 四阶段队列框架已写，未迁出旧代码 | `crates/victory-gpu/src/pipeline_stages.rs`（`StageQueue` / `StageMetrics`） | 按 `CommandDecoder` -> `ResidencyPlanner` -> `AsyncPsoCompiler` -> `PresentPacer` 逐步将 `crates/victory-gpu/src/host.rs` 的提交循环拆分为 4 个独立线程模块 |
+| 8 | **DXR 1.1 硬件光追接管** | 探测与实例转换已写，未接管命令列表 | `crates/victory-gpu/src/dxr_bvh.rs`（`probe_dxr_tier` / `to_dxr_instance_desc`） | 在 `crates/victory-gpu/src/list.rs` 与 `host.rs` 中拦截主机 BVH 构建/遍历提交，转为原生 `BuildRaytracingAccelerationStructure` 与 `DispatchRays` |
+| 9 | **多进程隔离 PSO 编译池** | 协调器与黑名单已写，未接编译入口 | `crates/victory-gpu/src/pipeline/isolated_worker.rs`（`QuarantineList`） | 在 `apps/victory` 增加 `--compile-pso-worker` 子命令，并在 `crates/victory-gpu/src/pipeline/make.rs` 中调用 `run_isolated_compile()` 隔离高危驱动编译 |
+| 10 | **内存内冷页压缩 + VEH 解压** | 编解码与存储已写，未挂钩 VEH | `crates/victory-hle/src/modules/cold_compress.rs`（`ColdPageStore`） | 在 `crates/victory-hle/src/modules/xmem.rs` 增加后台冷段扫描（`DiscardVirtualMemory` / `MEM_RESET` + `store_page`）并在 VEH 页故障处理器中调用 `take_page()` 还原 |
+| 11 | **暂停地图修正 & 确定性材质烘焙** | 坐标算法已写，未挂 UI；烘焙状态机未改 | `crates/victory-gpu/src/ui_matrix.rs`（`UiRectifier`） | 逆向挂钩游戏 UI 视口投影与鼠标输入坐标接入 `UiRectifier::window_to_ui_norm()`；在 `crates/victory-gpu/src/descriptor/host.rs` 为烘焙槽位加显式原子就绪屏障防棋盘格/黑图 |
+
+**建议接力顺序**：先在 Windows RTX 4060 Ti 上编译并通过全部单元测试、跑一轮 `-Monitor` 拿到真实 `report-*.md`，然后每次只切流上述清单中的 1 项并做同场景 A/B 验证。
 
 ## 二、环境准备与编译教程（Windows）
 
