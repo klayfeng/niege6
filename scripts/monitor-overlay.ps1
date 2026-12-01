@@ -34,11 +34,13 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 # Win32 + GDI helpers: click-through layered window, capture exclusion, Per-Monitor DPI,
 # responsive global hotkeys, and zero-stutter 32x18 StretchBlt/GetDIBits frame sampling.
-Add-Type -Namespace FoxMonitor -Name Win32 -MemberDefinition @"
+$csPath = Join-Path ([IO.Path]::GetTempPath()) ('foxmon-' + [guid]::NewGuid().ToString('N') + '.cs')
+[IO.File]::WriteAllText($csPath, @"
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
 
+namespace FoxMonitor {
 [StructLayout(LayoutKind.Sequential)]
 public struct RECT { public int Left, Top, Right, Bottom; }
 
@@ -160,7 +162,10 @@ public static class Win32 {
         }
     }
 }
-"@
+}
+"@)
+Add-Type -Path $csPath
+Remove-Item $csPath -Force -ErrorAction SilentlyContinue
 
 # Enable Per-Monitor-V2 DPI awareness before creating any WinForms control or reading Screen.Bounds.
 try {

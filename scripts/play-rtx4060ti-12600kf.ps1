@@ -1,18 +1,16 @@
 # Tuned launcher wrapper for NVIDIA RTX 4060 Ti (8 GB or 16 GB) + Intel i5-12600KF (6P+4E / 16T) + 32 GB RAM.
+# (Syntax fixed for PowerShell 5.1/7 compatibility: the original used if-expressions inside
+# hashtable literals, which no PowerShell version parses.)
 # Auto-detects 8 GB vs 16 GB VRAM on the RTX 4060 Ti and configures:
 #   - Phase 1: 16 MiB Placed-Resource Slab allocator (VICTORY_AHEAD_SLAB=1) + DLSS/FG VRAM guard band
 #   - Phase 2: Zero-Shadow SEC_COMMIT physical sections + OpenExistingHeapFromFileMapping + ReBAR WC_BAR
 #   - Phase 3: Sparse Texture Residency + Adaptive Mip-0 withholding under VRAM pressure
-#   - NVIDIA Visual Fixes:
-#       * Removes Wave32 blocky water patches (5dc3b25986622949, 6f225b641c5b0708; use -KeepWaterLight to re-enable)
-#       * Prevents solid black indoor/shadow patches (VICTORY_AMBIENT=0.9, VICTORY_AMBIENT_SPECULAR=1)
-#       * Prevents milky/white air-scattering washout (VICTORY_AMBIENT_AIR=1.5, VICTORY_EARLY_DEPTH=1)
-#       * Boosts distant scene clarity via settings.xml (16x AF, lodScale=1.15, grassLod=1.0, motionBlur=false)
+#   - NVIDIA Visual Fixes: blocky water patches left out, ambient/air/specular tuning,
+#     distant scene clarity via settings.xml (16x AF, lodScale, motion blur off)
 #
 # Usage:
 #   .\scripts\play-rtx4060ti-12600kf.ps1 -Exe 'D:\Games\MyCopy'
 #   .\scripts\play-rtx4060ti-12600kf.ps1 -Exe 'D:\Games\MyCopy' -Dlss quality -KeepWaterLight
-#   .\scripts\play-rtx4060ti-12600kf.ps1 -Exe 'D:\Games\MyCopy' -NoZeroShadow -StockGraphics
 param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
@@ -22,7 +20,7 @@ param(
     [switch]$NoZeroShadow,
     [switch]$KeepWaterLight,
     [switch]$StockGraphics,
-    [switch]$Monitor,
+    [switch]$NoMonitor,
     [switch]$SkipPreflight,
     [switch]$SeriesS,
     [ValidateRange(0, 1000)][int]$Fps = 0,
@@ -43,7 +41,7 @@ Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-
 }
 
 # Apply distant-LOD / 16x AF / motion-blur-off tuning to settings.xml (backs up settings.xml.orig once).
-$dataDir = if ($env:VICTORY_DATA_DIR) { $env:VICTORY_DATA_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\data' }
+if ($env:VICTORY_DATA_DIR) { $dataDir = $env:VICTORY_DATA_DIR } else { $dataDir = Join-Path $env:LOCALAPPDATA 'victory\data' }
 if (Test-Path -LiteralPath $dataDir) {
     $settingsFile = Get-ChildItem -LiteralPath $dataDir -Filter settings.xml -Recurse -ErrorAction SilentlyContinue |
         Where-Object { $_.Directory.Name -eq 'settings' } | Select-Object -First 1
@@ -52,8 +50,9 @@ if (Test-Path -LiteralPath $dataDir) {
         if (-not (Test-Path -LiteralPath $origFile)) { Copy-Item -LiteralPath $settingsFile.FullName -Destination $origFile }
         $xmlText = [IO.File]::ReadAllText($origFile)
         if (-not $StockGraphics) {
+            if ($vramGB -ge 14) { $lod = '1.200000' } else { $lod = '1.100000' }
             $gfx = @{
-                lodScale               = if ($vramGB -ge 14) { '1.200000' } else { '1.100000' }
+                lodScale               = $lod
                 grassLod               = '1.000000'
                 anisotropicFiltering   = '16'
                 motionBlur             = 'false'
@@ -69,7 +68,8 @@ if (Test-Path -LiteralPath $dataDir) {
 
 # Windows 10 compatibility check: ensure D3D12 Agility SDK (D3D12Core.dll) is present beside victory.exe.
 $repoRoot = Split-Path $PSScriptRoot -Parent
-$binDir = Join-Path $repoRoot (if ($Build -eq 'diag') { 'target\diag' } else { 'target\release' })
+if ($Build -eq 'diag') { $binSub = 'target\diag' } else { $binSub = 'target\release' }
+$binDir = Join-Path $repoRoot $binSub
 $victoryBin = Join-Path $binDir 'victory.exe'
 if ([Environment]::OSVersion.Version.Build -lt 22000 -and (Test-Path -LiteralPath $binDir)) {
     $d3d12Core = Join-Path $binDir 'D3D12\D3D12Core.dll'
@@ -98,18 +98,21 @@ if (-not $SkipPreflight -and -not $PrepareOnly -and $Dlss -ne 'off' -and (Test-P
         Write-Warning "[foxhound-rtx4060ti] DLSS preflight probe could not run ($($_.Exception.Message)); continuing with requested settings."
     }
 }
-$guardMb = if ($useFg) { '640' } elseif ($Dlss -ne 'off') { '384' } else { '0' }
-$leaveOut = if ($KeepWaterLight) {
-    '02384a60fda6f2d0,731a39171b568298'
+if ($useFg) { $guardMb = '640' } elseif ($Dlss -ne 'off') { $guardMb = '384' } else { $guardMb = '0' }
+if ($KeepWaterLight) {
+    $leaveOut = '02384a60fda6f2d0,731a39171b568298'
 } else {
     # Also exclude the two Wave32 tiled water-light shaders that produce black blocky patches on NVIDIA (+~15 ms GPU saved)
-    '02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708'
+    $leaveOut = '02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708'
 }
+
+if ($vramGB -ge 14) { $bufsAhead = '4096'; $levelsMin = '1024'; $texMax = '2048' } else { $bufsAhead = '2048'; $levelsMin = '512'; $texMax = '1024' }
+if ($NoZeroShadow) { $zsOn = '0' } else { $zsOn = '1' }
 
 $tuned = @{
     # 1. NVIDIA Placed-Resource Slab allocator (16 MiB heaps instead of per-buffer CreateCommittedResource)
     VICTORY_AHEAD_SLAB           = '1'
-    VICTORY_BUFFERS_AHEAD        = if ($vramGB -ge 14) { '4096' } else { '2048' }
+    VICTORY_BUFFERS_AHEAD        = $bufsAhead
     # 2. Local VRAM guard band for DLSS-SR + DLSS-FG + Reflex
     VICTORY_DLSS_VRAM_GUARD_MB   = $guardMb
     # 3. 32 GB RAM: disable small-RAM throttling and never page physical memory to NVMe
@@ -123,13 +126,13 @@ $tuned = @{
     # 5. Phase 3 Sparse Texture Residency & Adaptive Mip-0 Eviction
     VICTORY_LEVELS_ON_DEMAND     = '1'
     VICTORY_ADAPTIVE_MIPS        = '1'
-    VICTORY_LEVELS_MIN_KB        = if ($vramGB -ge 14) { '1024' } else { '512' }
-    VICTORY_TEXTURE_MAX          = if ($vramGB -ge 14) { '2048' } else { '1024' }
+    VICTORY_LEVELS_MIN_KB        = $levelsMin
+    VICTORY_TEXTURE_MAX          = $texMax
     # 6. Phase 2 Zero-Shadow Unified Backing (32 GB RAM)
-    VICTORY_PORT_CONSTANTS       = if ($NoZeroShadow) { '0' } else { '1' }
-    VICTORY_XMEM_COMMIT_SECTIONS = if ($NoZeroShadow) { '0' } else { '1' }
-    VICTORY_ZERO_SHADOW          = if ($NoZeroShadow) { '0' } else { '1' }
-    VICTORY_WC_BAR               = if ($NoZeroShadow) { '0' } else { '1' }
+    VICTORY_PORT_CONSTANTS       = $zsOn
+    VICTORY_XMEM_COMMIT_SECTIONS = $zsOn
+    VICTORY_ZERO_SHADOW          = $zsOn
+    VICTORY_WC_BAR               = $zsOn
     # 7. NVIDIA Visual Artifact Fixes (blocky water, solid black shadows, milky white indoor haze)
     VICTORY_LEAVE_OUT            = $leaveOut
     VICTORY_AMBIENT              = '0.9'
@@ -148,9 +151,9 @@ $tuned = @{
 
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 
-$zs = if ($NoZeroShadow) { 'Off' } else { 'On (SEC_COMMIT + FileMapping + WC_BAR)' }
-$waterMode = if ($KeepWaterLight) { 'StockLight' } else { 'CleanWater (no blocky tiles)' }
-$gfxMode = if ($StockGraphics) { 'Stock' } else { 'CrispDistantLOD+16xAF' }
+if ($NoZeroShadow) { $zs = 'Off' } else { $zs = 'On (SEC_COMMIT + FileMapping + WC_BAR)' }
+if ($KeepWaterLight) { $waterMode = 'StockLight' } else { $waterMode = 'CleanWater (no blocky tiles)' }
+if ($StockGraphics) { $gfxMode = 'Stock' } else { $gfxMode = 'CrispDistantLOD+16xAF' }
 Write-Host "[foxhound-rtx4060ti] VRAM=${vramGB}GB | DLSS=$Dlss | FG=$useFg | Guard=${guardMb}MB | ZeroShadow=$zs | Water=$waterMode | Gfx=$gfxMode"
 
 $argsHash = @{
@@ -166,9 +169,13 @@ if ($Fps -gt 0)   { $argsHash.Fps         = $Fps }
 if ($PrepareOnly) { $argsHash.PrepareOnly = $true }
 if ($NoPrepare)   { $argsHash.NoPrepare   = $true }
 
-if ($Monitor -and -not $PrepareOnly) {
+if (-not $NoMonitor -and -not $PrepareOnly) {
     $monScript = Join-Path $PSScriptRoot 'monitor-overlay.ps1'
-    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$monScript`"")
+    # The overlay uses PowerShell 7 syntax; prefer pwsh, fall back to Windows PowerShell.
+    $monPsh = 'powershell.exe'
+    $pwsh = Get-Command 'pwsh' -ErrorAction SilentlyContinue
+    if ($pwsh) { $monPsh = $pwsh.Source }
+    Start-Process -FilePath $monPsh -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$monScript`"")
     Write-Host "[foxhound-rtx4060ti] Transparent click-through telemetry overlay started (F8: bookmark glitch, F9: stop & save report)"
 }
 

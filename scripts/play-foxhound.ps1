@@ -78,7 +78,7 @@ if (-not $SeriesS) {
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
 }
 if ($Dlss -ne 'off') {
-    $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { 'C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64' }
+    if ($env:VICTORY_STREAMLINE_DIR) { $sl = $env:VICTORY_STREAMLINE_DIR } else { $sl = 'C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64' }
     if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
         if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1' }
@@ -88,7 +88,7 @@ if ($Dlss -ne 'off') {
 }
 if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
-$console = if ($SeriesS) { 'series-s' } else { 'series-x' }
+if ($SeriesS) { $console = 'series-s' } else { $console = 'series-x' }
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README)."; return }
