@@ -1,24 +1,20 @@
 # Transparent click-through real-time telemetry overlay & post-game diagnostic reporter for foxhound / VIctory.
 # Features:
+#   - Single-instance mutex (never launches duplicate overlays or double-writes reports).
 #   - Borderless, always-on-top, click-through (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE) HUD
 #     with WDA_EXCLUDEFROMCAPTURE (never pollutes F8 screenshots or black-screen detection) and
 #     Per-Monitor-V2 DPI awareness (accurate coordinates on 125%/150% scaled 1440p/4K displays).
 #   - Ultra-low-overhead real-time monitoring:
 #       * NVIDIA GPU utilization, VRAM used/total, temperature (cached nvidia-smi path, 2s cadence)
-#       * victory.exe RAM working set, private commit, and process ExitCode capture on exit/crash
-#       * Session-scoped victory.exe log tailing: exact foxhound FPS / frame-ms / CPU-preparing parser,
-#         1% Low & P10 FPS stats, shader/pipeline stalls, VRAM pressure, PCIe spills, OOM, TDR, and crash tail
-#       * Zero-stutter 32x18 GDI StretchBlt + GetDIBits sampling every 3s (2.3 KB buffer, no 4K bitmap alloc):
-#         auto-detects Black Screen, White/Milky Washout, and Frozen Frames
+#       * victory.exe RAM working set, private commit, and reliable Win32 GetExitCodeProcess capture
+#       * Clean ANSI-stripped, severity-aware victory.exe log tailing: exact foxhound FPS / frame-ms /
+#         CPU-preparing / dropped-draws parser, 1% Low & P10 FPS stats, zero-false-positive issue alerts
+#       * Zero-stutter 32x18 GDI StretchBlt + GetDIBits sampling every 3s (2.3 KB buffer, no 4K bitmap alloc)
 #   - Responsive global hotkeys (dedicated 100 ms poller with latched 0x0001 detection):
 #       * F8: Bookmark current visual glitch (saves a PNG screenshot + full snapshot into the report)
 #       * F9: Stop monitor early and generate the Markdown diagnostic report immediately
 #   - Auto-generates a structured Markdown + JSON report when victory.exe exits:
 #       %LOCALAPPDATA%\victory\telemetry\report-<timestamp>.md
-#
-# Usage:
-#   .\scripts\monitor-overlay.ps1
-#   .\scripts\monitor-overlay.ps1 -Corner TopLeft -Opacity 0.72
 param(
     [ValidateSet('TopLeft', 'TopRight', 'BottomLeft', 'BottomRight')][string]$Corner = 'TopLeft',
     [ValidateRange(0.25, 0.95)][double]$Opacity = 0.70,
@@ -30,10 +26,17 @@ param(
 )
 $ErrorActionPreference = 'Continue'
 
+# Single-instance guard so launching twice never creates duplicate overlays/reports
+$createdNew = $false
+$instanceMutex = New-Object System.Threading.Mutex($true, 'Local\FoxhoundMonitorOverlay', [ref]$createdNew)
+if (-not $createdNew) {
+    $instanceMutex.Dispose()
+    return
+}
+
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
-# Win32 + GDI helpers: click-through layered window, capture exclusion, Per-Monitor DPI,
-# responsive global hotkeys, and zero-stutter 32x18 StretchBlt/GetDIBits frame sampling.
+# Win32 + GDI helpers compiled via temp .cs file (works cleanly in both Windows PowerShell 5.1 and PowerShell 7).
 $csPath = Join-Path ([IO.Path]::GetTempPath()) ('foxmon-' + [guid]::NewGuid().ToString('N') + '.cs')
 [IO.File]::WriteAllText($csPath, @"
 using System;
@@ -85,6 +88,7 @@ public static class Win32 {
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+    [DllImport("kernel32.dll")] public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
 
     [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
     [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr hDC);
@@ -185,10 +189,11 @@ $stamp = $monitorStartTime.ToString('yyyyMMdd-HHmmss')
 $reportMd = Join-Path $OutDir "report-$stamp.md"
 $reportJson = Join-Path $OutDir "events-$stamp.json"
 $shotsDir = Join-Path $OutDir "shots-$stamp"
+$ansiRegex = '\x1b\[[0-9;]*[A-Za-z]'
 
 # Resolve nvidia-smi once at startup (avoids per-tick PATH search overhead).
 $nvidiaSmiCmd = Get-Command 'nvidia-smi' -ErrorAction SilentlyContinue
-$nvidiaSmiPath = if ($nvidiaSmiCmd) { $nvidiaSmiCmd.Source } else { $null }
+if ($nvidiaSmiCmd) { $nvidiaSmiPath = $nvidiaSmiCmd.Source } else { $nvidiaSmiPath = $null }
 
 # Capture static environment snapshot once at startup.
 $envInfo = [ordered]@{
@@ -208,44 +213,47 @@ if ($nvidiaSmiPath) {
 
 # Session state & counters
 $state = [ordered]@{
-    StartedAt          = $monitorStartTime.ToString('yyyy-MM-dd HH:mm:ss')
-    EndedAt            = ''
-    GameSeen           = $false
-    GameExited         = $false
-    GamePid            = 0
-    ExitCode           = $null
-    ExitCodeHex        = 'N/A'
-    ExitSummary        = 'N/A'
-    ActiveLogFile      = ''
-    LogOffset          = [long]0
-    Samples            = 0
-    PeakVramMiB        = 0
-    TotalVramMiB       = 0
-    PeakRamMiB         = 0
-    PeakCommitMiB      = 0
-    MaxGpuTempC        = 0
-    MinFps             = 999.0
-    MaxFrameMs         = 0.0
-    FpsSum             = 0.0
-    FpsCount           = 0
-    CpuPrepSum         = 0.0
-    CpuPrepCount       = 0
-    StutterCount       = 0
-    BlackScreenEvents  = 0
-    WhiteScreenEvents  = 0
-    FreezeEvents       = 0
-    UserBookmarks      = 0
-    LastFrameHash      = ''
-    SameHashHits       = 0
-    BlackStreak        = 0
-    WhiteStreak        = 0
-    LastF8At           = [DateTime]::MinValue
-    LastGpuSampleAt    = [DateTime]::MinValue
-    LastScreenSampleAt = [DateTime]::MinValue
-    LatestFpsText      = '--'
-    LatestCpuPrepText  = '--'
-    LatestGpuText      = 'VRAM: --'
-    LatestStatus       = 'Waiting for victory.exe...'
+    StartedAt            = $monitorStartTime.ToString('yyyy-MM-dd HH:mm:ss')
+    EndedAt              = ''
+    GameSeen             = $false
+    GameExited           = $false
+    StoppedByF9          = $false
+    GamePid              = 0
+    ExitCode             = $null
+    ExitCodeHex          = 'N/A'
+    ExitSummary          = 'N/A'
+    ActiveLogFile        = ''
+    LogOffset            = [long]0
+    Samples              = 0
+    PeakVramMiB          = 0
+    TotalVramMiB         = 0
+    PeakRamMiB           = 0
+    PeakCommitMiB        = 0
+    MaxGpuTempC          = 0
+    MinFps               = 999.0
+    MaxFrameMs           = 0.0
+    FpsSum               = 0.0
+    FpsCount             = 0
+    CpuPrepSum           = 0.0
+    CpuPrepCount         = 0
+    MaxDroppedNoPipeline = 0
+    LastTileNoHeapCount  = 0
+    StutterCount         = 0
+    BlackScreenEvents    = 0
+    WhiteScreenEvents    = 0
+    FreezeEvents         = 0
+    UserBookmarks        = 0
+    LastFrameHash        = ''
+    SameHashHits         = 0
+    BlackStreak          = 0
+    WhiteStreak          = 0
+    LastF8At             = [DateTime]::MinValue
+    LastGpuSampleAt      = [DateTime]::MinValue
+    LastScreenSampleAt   = [DateTime]::MinValue
+    LatestFpsText        = '--'
+    LatestCpuPrepText    = '--'
+    LatestGpuText        = 'VRAM: --'
+    LatestStatus         = 'Waiting for victory.exe...'
 }
 
 # Categorized issue counters & recent samples
@@ -286,8 +294,7 @@ function Add-Event([string]$Category, [string]$Severity, [string]$Detail, [strin
     while ($recentAlerts.Count -gt 5) { $recentAlerts.RemoveAt(0) }
 }
 
-function Get-ExitCodeDescription([int]$code) {
-    $u = [uint32]($code -band 0xFFFFFFFF)
+function Get-ExitCodeDescription([uint32]$u) {
     switch ($u) {
         0x00000000 { return 'Normal Exit' }
         0xC0000005 { return 'ACCESS_VIOLATION (Memory read/write fault)' }
@@ -307,12 +314,43 @@ function Capture-ExitStatus {
     try {
         $script:trackedProc.Refresh()
         if ($script:trackedProc.HasExited) {
-            $code = $script:trackedProc.ExitCode
-            $state.ExitCode = $code
-            $state.ExitCodeHex = ('0x{0:X8}' -f ($code -band 0xFFFFFFFF))
-            $state.ExitSummary = Get-ExitCodeDescription $code
+            $rawU = [uint32]0
+            $gotCode = $false
+            if ($null -ne $script:trackedProc.ExitCode) {
+                $rawU = [uint32]([int64]$script:trackedProc.ExitCode -band 0xFFFFFFFF)
+                $gotCode = $true
+            } else {
+                try {
+                    if ([FoxMonitor.Win32]::GetExitCodeProcess($script:trackedProc.Handle, [ref]$rawU) -and $rawU -ne 259) {
+                        $gotCode = $true
+                    }
+                } catch { }
+            }
+            if ($gotCode) {
+                $state.ExitCode = $rawU
+                $state.ExitCodeHex = ('0x{0:X8}' -f $rawU)
+                $state.ExitSummary = Get-ExitCodeDescription $rawU
+            }
         }
     } catch { }
+}
+
+function Get-GameWindowHandle {
+    if (-not $script:trackedProc) { return [IntPtr]::Zero }
+    try {
+        $script:trackedProc.Refresh()
+        if ($script:trackedProc.HasExited) { return [IntPtr]::Zero }
+        if ($script:trackedProc.MainWindowHandle -ne [IntPtr]::Zero) {
+            return $script:trackedProc.MainWindowHandle
+        }
+        # Re-query by PID once the game creates its D3D12 window after startup
+        $refreshed = Get-Process -Id $script:trackedProc.Id -ErrorAction SilentlyContinue
+        if ($refreshed -and $refreshed.MainWindowHandle -ne [IntPtr]::Zero) {
+            $script:trackedProc = $refreshed
+            return $refreshed.MainWindowHandle
+        }
+    } catch { }
+    return [IntPtr]::Zero
 }
 
 function Get-NvidiaStats {
@@ -399,7 +437,7 @@ function Inspect-GameFrame([IntPtr]$hwnd) {
 
 function Tail-VictoryLog {
     if (-not (Test-Path -LiteralPath $LogDir)) { return }
-    # Only attach to logs created or updated during the current monitor session (avoids stale log pollution).
+    # Only attach to logs updated during the current monitor session.
     $cutoff = $monitorStartTime.AddSeconds(-5)
     $newest = Get-ChildItem -LiteralPath $LogDir -Filter '*.log' -File -ErrorAction SilentlyContinue |
         Where-Object { $_.LastWriteTime -ge $cutoff } |
@@ -407,7 +445,13 @@ function Tail-VictoryLog {
     if (-not $newest) { return }
     if ($state.ActiveLogFile -ne $newest.FullName) {
         $state.ActiveLogFile = $newest.FullName
-        $state.LogOffset = 0
+        # If attaching to a log that was already created before the monitor started, tail from the end
+        # instead of replaying old startup history under the current timestamp.
+        if ($newest.CreationTime -lt $monitorStartTime.AddSeconds(-10)) {
+            $state.LogOffset = [long]$newest.Length
+        } else {
+            $state.LogOffset = [long]0
+        }
     }
     try {
         $fs = [IO.File]::Open($state.ActiveLogFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
@@ -421,15 +465,15 @@ function Tail-VictoryLog {
 
         foreach ($line in ($chunk -split "`r?`n")) {
             if (-not $line) { continue }
-            $trimmed = $line.Trim()
-            if ($trimmed) {
-                $lastLogLines.Enqueue($trimmed)
-                while ($lastLogLines.Count -gt 20) { [void]$lastLogLines.Dequeue() }
-            }
+            $clean = [regex]::Replace($line, $ansiRegex, '').Trim()
+            if (-not $clean) { continue }
+
+            $lastLogLines.Enqueue($clean)
+            while ($lastLogLines.Count -gt 20) { [void]$lastLogLines.Dequeue() }
 
             # Exact foxhound host.rs frame line:
-            # "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies ...)"
-            if ($line -match '(\d+(?:\.\d+)?)\s*fps,\s*(\d+(?:\.\d+)?)\s*ms/frame(?:\s*\((\d+(?:\.\d+)?)\s*preparing)?') {
+            # "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies ...), ... dropped N without a host pipeline"
+            if ($clean -match '(\d+(?:\.\d+)?)\s*fps,\s*(\d+(?:\.\d+)?)\s*ms/frame(?:\s*\((\d+(?:\.\d+)?)\s*preparing)?') {
                 $fps = [double]$Matches[1]
                 $ms = [double]$Matches[2]
                 if ($fps -gt 0.5 -and $fps -lt 500) {
@@ -450,29 +494,74 @@ function Tail-VictoryLog {
                         $state.LatestCpuPrepText = "{0:N1}ms" -f $cpuPrep
                     }
                 }
-            } elseif ($line -match 'frame_ms=(\d+(?:\.\d+)?)') {
+                if ($clean -match 'dropped\s+(\d+)\s+without a host pipeline') {
+                    $dropN = [int]$Matches[1]
+                    if ($dropN -gt $state.MaxDroppedNoPipeline) { $state.MaxDroppedNoPipeline = $dropN }
+                }
+                continue
+            } elseif ($clean -match 'frame_ms=(\d+(?:\.\d+)?)') {
                 $ms = [double]$Matches[1]
                 if ($ms -gt $state.MaxFrameMs -and $ms -lt 30000) { $state.MaxFrameMs = $ms }
                 if ($ms -ge 65.0) { $state.StutterCount++ }
             }
 
-            # Classify concrete error / warning events from victory.exe logs
-            if ($line -match 'VRAM pressure|shared-memory spill|system changed the budget') {
-                Add-Event 'VramOrSharedSpill' 'WARN' $trimmed
-            } elseif ($line -match 'E_OUTOFMEMORY|no heap|not resident|allocation_error|upload_refused') {
-                Add-Event 'OutOfMemoryOrAlloc' 'HIGH' $trimmed
-            } elseif ($line -match 'DXGI_ERROR_DEVICE_REMOVED|DEVICE_HUNG|TDR|page fault') {
-                Add-Event 'DeviceLostOrTdr' 'CRITICAL' $trimmed
-            } elseif ($line -match 'pipeline.*refused|shader.*fail|compile.*stall|wave32|missing pipeline') {
-                if ($logErrorSamples.Add($trimmed) -or $issueCounts.ShaderOrPipelineStall -lt 20) {
-                    Add-Event 'ShaderOrPipelineStall' 'WARN' $trimmed
+            $isWarnOrErr = $clean -match '\s(WARN|ERROR)\s'
+
+            # 1. Real GPU device loss / hang / page fault (never match INFO victory_gpu::tdr config line)
+            if ($clean -match 'DXGI_ERROR_DEVICE_REMOVED|DXGI_ERROR_DEVICE_HUNG|device removed|device lost|GPU hang|page fault') {
+                Add-Event 'DeviceLostOrTdr' 'CRITICAL' $clean
+                continue
+            }
+
+            # 2. VRAM pressure / shared-memory spill / OS budget drop
+            if ($clean -match 'VRAM pressure|shared-memory spill|system changed the budget') {
+                Add-Event 'VramOrSharedSpill' 'WARN' $clean
+                continue
+            }
+
+            # 3. Sparse tile heap exhaustion (only alert when cumulative counter actually rises)
+            if ($clean -match '(\d+)\s+uploads left a held level without memory') {
+                $noHeapN = [int]$Matches[1]
+                if ($noHeapN -gt $state.LastTileNoHeapCount) {
+                    $delta = $noHeapN - $state.LastTileNoHeapCount
+                    $state.LastTileNoHeapCount = $noHeapN
+                    Add-Event 'OutOfMemoryOrAlloc' 'HIGH' "Sparse tile pool short of memory (+$delta, total $noHeapN): $clean"
+                }
+                continue
+            }
+
+            # 4. Real OOM / allocation failure warnings & errors
+            if ($isWarnOrErr -and $clean -match 'E_OUTOFMEMORY|no heap for|not resident|allocation_error|upload_refused') {
+                Add-Event 'OutOfMemoryOrAlloc' 'HIGH' $clean
+                continue
+            }
+
+            # 5. Real shader translation / Wave32 lowering / PSO stall warnings & errors
+            if ($isWarnOrErr -and $clean -match 'shader does not translate|no wave32 lowering|pipeline.*refused|shader.*fail|compile.*stall|missing pipeline') {
+                if ($logErrorSamples.Add($clean) -or $issueCounts.ShaderOrPipelineStall -lt 20) {
+                    Add-Event 'ShaderOrPipelineStall' 'WARN' $clean
                 } else { $issueCounts.ShaderOrPipelineStall++ }
-            } elseif ($line -match 'texture.*waiting|levels stay empty|neutral\(\)|staging_deferred|no block of texture') {
-                if ($logErrorSamples.Add($trimmed) -or $issueCounts.TextureOrMaterialLag -lt 20) {
-                    Add-Event 'TextureOrMaterialLag' 'WARN' $trimmed
+                continue
+            }
+
+            # 6. Severe texture refresh hitch (> 200 ms/frame) or real texture failure warnings
+            if ($clean -match 'texture refreshes per frame, all threads:\s*(\d+(?:\.\d+)?)\s*ms') {
+                $texMs = [double]$Matches[1]
+                if ($texMs -ge 200.0) {
+                    Add-Event 'TextureOrMaterialLag' 'WARN' "Heavy texture refresh spike (${texMs} ms): $clean"
+                }
+                continue
+            }
+            if ($isWarnOrErr -and $clean -match 'levels stay empty|neutral\(\)|staging_deferred|no block of texture') {
+                if ($logErrorSamples.Add($clean) -or $issueCounts.TextureOrMaterialLag -lt 20) {
+                    Add-Event 'TextureOrMaterialLag' 'WARN' $clean
                 } else { $issueCounts.TextureOrMaterialLag++ }
-            } elseif ($line -match 'dropped draw|descriptor.*exhaust|slot.*full') {
-                Add-Event 'DroppedDrawOrDesc' 'HIGH' $trimmed
+                continue
+            }
+
+            # 7. Descriptor exhaustion / dropped draw warnings
+            if ($isWarnOrErr -and $clean -match 'descriptor.*exhaust|slot.*full|dropped draw') {
+                Add-Event 'DroppedDrawOrDesc' 'HIGH' $clean
             }
         }
     } catch { }
@@ -484,9 +573,9 @@ function Write-FinalReport {
     Capture-ExitStatus
 
     $state.EndedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    $avgFps = if ($state.FpsCount -gt 0) { "{0:N1}" -f ($state.FpsSum / $state.FpsCount) } else { 'N/A' }
-    $minFps = if ($state.MinFps -lt 998.0) { "{0:N1}" -f $state.MinFps } else { 'N/A' }
-    $avgCpuPrep = if ($state.CpuPrepCount -gt 0) { "{0:N1} ms" -f ($state.CpuPrepSum / $state.CpuPrepCount) } else { 'N/A' }
+    if ($state.FpsCount -gt 0) { $avgFps = "{0:N1}" -f ($state.FpsSum / $state.FpsCount) } else { $avgFps = 'N/A' }
+    if ($state.MinFps -lt 998.0) { $minFps = "{0:N1}" -f $state.MinFps } else { $minFps = 'N/A' }
+    if ($state.CpuPrepCount -gt 0) { $avgCpuPrep = "{0:N1} ms" -f ($state.CpuPrepSum / $state.CpuPrepCount) } else { $avgCpuPrep = 'N/A' }
 
     $low1Fps = 'N/A'
     $p10Fps = 'N/A'
@@ -502,12 +591,14 @@ function Write-FinalReport {
         $p10Fps = "{0:N1}" -f $sorted[$p10Idx]
     }
 
-    $exitLine = if ($null -ne $state.ExitCode) {
-        "$($state.ExitCodeHex) ($($state.ExitSummary))"
+    if ($null -ne $state.ExitCode) {
+        $exitLine = "$($state.ExitCodeHex) ($($state.ExitSummary))"
+    } elseif ($state.StoppedByF9) {
+        $exitLine = 'Stopped early via F9 (victory.exe still running)'
     } elseif ($state.GameSeen) {
-        'Unknown (process handle unavailable or stopped early via F9)'
+        $exitLine = 'Exited (ExitCode unavailable from process handle)'
     } else {
-        'victory.exe was not observed during this session'
+        $exitLine = 'victory.exe was not observed during this session'
     }
 
     $md = New-Object System.Collections.Generic.List[string]
@@ -525,11 +616,12 @@ function Write-FinalReport {
     $md.Add("| 平均 / P10 / 1% Low / 最低 FPS (日志) | $avgFps / $p10Fps / $low1Fps / $minFps |")
     $md.Add("| 平均 CPU Preparing 耗时 | $avgCpuPrep |")
     $md.Add("| 最大单帧耗时 / 卡顿次数 | $([math]::Round($state.MaxFrameMs, 1)) ms / $($state.StutterCount) 次 |")
+    $md.Add("| 无 Host Pipeline 最大单帧丢绘制 | $($state.MaxDroppedNoPipeline) draws |")
     $md.Add("| 显卡 VRAM 峰值 / 总量 | $($state.PeakVramMiB) MiB / $($state.TotalVramMiB) MiB |")
     $md.Add("| 最高 GPU 温度 | $($state.MaxGpuTempC) C |")
     $md.Add("| victory.exe 峰值物理内存 / 提交内存 | $($state.PeakRamMiB) MiB / $($state.PeakCommitMiB) MiB |")
     $md.Add("")
-    $md.Add("## 2. 自动捕获的异常汇总")
+    $md.Add("## 2. 自动捕获的真实异常汇总")
     $md.Add("| 问题类别 | 次数 |")
     $md.Add("| :--- | :--- |")
     foreach ($k in $issueCounts.Keys) {
@@ -541,7 +633,7 @@ function Write-FinalReport {
         $md.Add("- 本次会话未检测到明显异常事件。")
     } else {
         foreach ($ev in $events) {
-            $shotNote = if ($ev.Screenshot) { " [截图: $($ev.Screenshot)]" } else { '' }
+            if ($ev.Screenshot) { $shotNote = " [截图: $($ev.Screenshot)]" } else { $shotNote = '' }
             $md.Add("- ``[$($ev.Time)]`` **[$($ev.Severity)] $($ev.Category)**: $($ev.Detail)$shotNote")
         }
     }
@@ -635,18 +727,13 @@ $hotkeyTimer.Add_Tick({
     if ((($f8State -band 0x0001) -ne 0 -or ($f8State -band 0x8000) -ne 0) -and ($now - $state.LastF8At).TotalMilliseconds -ge 400) {
         $state.LastF8At = $now
         $state.UserBookmarks++
-        $hwnd = [IntPtr]::Zero
-        if ($script:trackedProc) {
-            try {
-                $script:trackedProc.Refresh()
-                if (-not $script:trackedProc.HasExited) { $hwnd = $script:trackedProc.MainWindowHandle }
-            } catch { }
-        }
-        $shot = if ($hwnd -ne [IntPtr]::Zero) { Save-GameScreenshot $hwnd 'user-mark' } else { '' }
+        $hwnd = Get-GameWindowHandle
+        if ($hwnd -ne [IntPtr]::Zero) { $shot = Save-GameScreenshot $hwnd 'user-mark' } else { $shot = '' }
         Add-Event 'UserBookmark' 'MARK' "Player marked visual/perf issue (FPS=$($state.LatestFpsText), CPU=$($state.LatestCpuPrepText), $($state.LatestGpuText))" $shot
     }
 
     if (($f9State -band 0x0001) -ne 0 -or ($f9State -band 0x8000) -ne 0) {
+        $state.StoppedByF9 = $true
         $hotkeyTimer.Stop()
         $timer.Stop()
         $form.Close()
@@ -709,9 +796,12 @@ $timer.Add_Tick({
         if ($commitMiB -gt $state.PeakCommitMiB) { $state.PeakCommitMiB = $commitMiB }
         $state.LatestStatus = "FPS: $($state.LatestFpsText) (Prep $($state.LatestCpuPrepText)) | RAM: ${ramMiB}MB (Commit ${commitMiB}MB)`n$($state.LatestGpuText)"
 
-        if ($script:trackedProc.MainWindowHandle -ne [IntPtr]::Zero -and ($now - $state.LastScreenSampleAt).TotalSeconds -ge $ScreenSampleSec) {
-            $state.LastScreenSampleAt = $now
-            Inspect-GameFrame $script:trackedProc.MainWindowHandle
+        if (($now - $state.LastScreenSampleAt).TotalSeconds -ge $ScreenSampleSec) {
+            $hwnd = Get-GameWindowHandle
+            if ($hwnd -ne [IntPtr]::Zero) {
+                $state.LastScreenSampleAt = $now
+                Inspect-GameFrame $hwnd
+            }
         }
     } else {
         $state.LatestStatus = "Waiting for victory.exe...`n$($state.LatestGpuText)"
@@ -739,6 +829,8 @@ try {
     $timer.Stop()
     $timer.Dispose()
     Write-FinalReport
+    try { $instanceMutex.ReleaseMutex() } catch { }
+    $instanceMutex.Dispose()
     Write-Host "[Foxhound Monitor] Diagnostic report saved to: $reportMd"
     if (Test-Path -LiteralPath $OutDir) { Start-Process $OutDir }
 }

@@ -119,16 +119,34 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
-/// Hysteresis for local VRAM pressure and PCIe shared-memory spill detection.
-/// Protects 8-12 GB RTX cards from hitting NVIDIA's PCIe shared-memory cliff.
+/// Hysteresis for local VRAM pressure and true PCIe shared-memory spill detection.
+/// Note: D3D12 upload/staging heaps and file-mapping heaps legitimately reside in
+/// shared system memory (1.5-2.5 GiB on 16 GB cards) even when local VRAM is mostly
+/// free. Only treat shared memory as a VRAM spill when local VRAM is also elevated,
+/// or when shared usage reaches an extreme emergency ceiling.
 fn next_vram_pressure(was: bool, local_budget: u64, local_used: u64, shared_used: u64) -> bool {
     if local_budget == 0 {
         return false;
     }
-    if was {
-        local_used >= local_budget * 74 / 100 || shared_used >= 1024 * MIB
+    let high_vram = local_budget >= 11 * GIB;
+    if high_vram {
+        if was {
+            local_used >= local_budget * 80 / 100
+                || (local_used >= local_budget * 65 / 100 && shared_used >= 2048 * MIB)
+                || shared_used >= 4608 * MIB
+        } else {
+            local_used >= local_budget * 88 / 100
+                || (local_used >= local_budget * 72 / 100 && shared_used >= 3072 * MIB)
+                || shared_used >= 6144 * MIB
+        }
+    } else if was {
+        local_used >= local_budget * 74 / 100
+            || (local_used >= local_budget * 58 / 100 && shared_used >= 1024 * MIB)
+            || shared_used >= 2048 * MIB
     } else {
-        local_used >= local_budget * 82 / 100 || shared_used >= 1536 * MIB
+        local_used >= local_budget * 82 / 100
+            || (local_used >= local_budget * 65 / 100 && shared_used >= 1536 * MIB)
+            || shared_used >= 3072 * MIB
     }
 }
 
@@ -259,14 +277,20 @@ mod tests {
 
     #[test]
     fn vram_pressure_tracks_local_ratio_and_shared_spill() {
-        let budget = 8 * GIB;
-        assert!(!next_vram_pressure(false, budget, 6 * GIB, 512 * MIB));
-        // Enters at >= 82% local budget or >= 1.5 GiB shared spill
-        assert!(next_vram_pressure(false, budget, budget * 83 / 100, 256 * MIB));
-        assert!(next_vram_pressure(false, budget, 4 * GIB, 1536 * MIB));
-        // Hysteresis holds until < 74% local AND < 1 GiB shared
-        assert!(next_vram_pressure(true, budget, budget * 76 / 100, 256 * MIB));
-        assert!(next_vram_pressure(true, budget, 4 * GIB, 1024 * MIB));
-        assert!(!next_vram_pressure(true, budget, budget * 70 / 100, 512 * MIB));
+        let budget_8g = 8 * GIB;
+        assert!(!next_vram_pressure(false, budget_8g, 6 * GIB, 512 * MIB));
+        // Enters at >= 82% local budget or >= 65% local + >= 1.5 GiB shared spill
+        assert!(next_vram_pressure(false, budget_8g, budget_8g * 83 / 100, 256 * MIB));
+        assert!(next_vram_pressure(false, budget_8g, budget_8g * 66 / 100, 1536 * MIB));
+        // Hysteresis holds until < 74% local and spill clears
+        assert!(next_vram_pressure(true, budget_8g, budget_8g * 76 / 100, 256 * MIB));
+        assert!(next_vram_pressure(true, budget_8g, budget_8g * 60 / 100, 1024 * MIB));
+        assert!(!next_vram_pressure(true, budget_8g, budget_8g * 55 / 100, 512 * MIB));
+
+        // 16 GB card: normal 1.6 GiB upload/staging shared memory with low local VRAM must NOT throttle
+        let budget_16g = 14 * GIB;
+        assert!(!next_vram_pressure(false, budget_16g, 2 * GIB, 1600 * MIB));
+        assert!(next_vram_pressure(false, budget_16g, budget_16g * 75 / 100, 3200 * MIB));
+        assert!(next_vram_pressure(false, budget_16g, budget_16g * 89 / 100, 512 * MIB));
     }
 }

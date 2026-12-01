@@ -210,8 +210,15 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
         return NORMAL_MS;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    // React immediately if NVIDIA WDDM has spilled >= 1.5 GiB into PCIe shared memory.
-    if used_pct >= 85 || shared_used >= (1536u64 << 20) {
+    // React only when local VRAM is high or WDDM actually spills into PCIe shared memory
+    // (1.5-2.5 GiB of shared memory on 16 GB cards is normal upload/staging heap usage).
+    let high_vram = budget >= (11u64 << 30);
+    let shared_spill = if high_vram {
+        (used_pct >= 72 && shared_used >= (3072u64 << 20)) || shared_used >= (6144u64 << 20)
+    } else {
+        (used_pct >= 65 && shared_used >= (1536u64 << 20)) || shared_used >= (3072u64 << 20)
+    };
+    if used_pct >= 85 || shared_spill {
         HIGH_MS
     } else if used_pct >= 75 {
         MODERATE_MS
@@ -13539,6 +13546,8 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // High (>= 85%, including over-budget)
         assert_eq!(vram_idle_ms(Some([100, 85, 0, 0])), 1_000);
         assert_eq!(vram_idle_ms(Some([10 * gib, 12 * gib, 0, 0])), 1_000);
+        // 16 GB card with 1.6 GiB upload/staging shared memory and low local VRAM stays kept
+        assert_eq!(keeps(Some([14 * gib, 2 * gib, 0, 1600u64 << 20])), 600_000);
         // Missing or zero budget falls back to normal
         assert_eq!(vram_idle_ms(None), 5_000);
         assert_eq!(vram_idle_ms(Some([0, 100, 0, 0])), 5_000);
