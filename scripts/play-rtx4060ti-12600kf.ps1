@@ -15,7 +15,7 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
     [switch]$NoFrameGen,
     [switch]$NoZeroShadow,
     [switch]$KeepWaterLight,
@@ -50,10 +50,10 @@ if (Test-Path -LiteralPath $dataDir) {
         if (-not (Test-Path -LiteralPath $origFile)) { Copy-Item -LiteralPath $settingsFile.FullName -Destination $origFile }
         $xmlText = [IO.File]::ReadAllText($origFile)
         if (-not $StockGraphics) {
-            if ($vramGB -ge 14) { $lod = '1.200000' } else { $lod = '1.100000' }
+            if ($vramGB -ge 14) { $lod = '1.350000'; $grass = '1.150000' } else { $lod = '1.100000'; $grass = '1.000000' }
             $gfx = @{
                 lodScale               = $lod
-                grassLod               = '1.000000'
+                grassLod               = $grass
                 anisotropicFiltering   = '16'
                 motionBlur             = 'false'
                 maxTexUpgradesPerFrame = '12'
@@ -106,7 +106,7 @@ if ($KeepWaterLight) {
     $leaveOut = '02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708'
 }
 
-if ($vramGB -ge 14) { $bufsAhead = '2048'; $levelsMin = '1024'; $texRoomPct = '92' } else { $bufsAhead = '1536'; $levelsMin = '512'; $texRoomPct = '88' }
+if ($vramGB -ge 14) { $bufsAhead = '2048'; $levelsMin = '1024'; $texRoomPct = '92'; $adaptiveMips = '0' } else { $bufsAhead = '1536'; $levelsMin = '512'; $texRoomPct = '88'; $adaptiveMips = '1' }
 if ($NoZeroShadow) { $zsOn = '0' } else { $zsOn = '1' }
 
 $tuned = @{
@@ -125,7 +125,7 @@ $tuned = @{
     VICTORY_HELPER_PRIORITY      = '1'
     # 5. Phase 3 Sparse Texture Residency & Adaptive Mip-0 Eviction
     VICTORY_LEVELS_ON_DEMAND     = '1'
-    VICTORY_ADAPTIVE_MIPS        = '1'
+    VICTORY_ADAPTIVE_MIPS        = $adaptiveMips
     VICTORY_LEVELS_MIN_KB        = $levelsMin
     VICTORY_TEXTURE_ROOM_PERCENT = $texRoomPct
     # 6. Phase 2 Zero-Shadow Unified Backing (32 GB RAM)
@@ -135,8 +135,8 @@ $tuned = @{
     VICTORY_WC_BAR               = $zsOn
     # 7. NVIDIA Visual Artifact Fixes (blocky water, solid black shadows, milky white indoor haze)
     VICTORY_LEAVE_OUT            = $leaveOut
-    VICTORY_AMBIENT              = '0.9'
-    VICTORY_AMBIENT_AIR          = '1.5'
+    VICTORY_AMBIENT              = '0.8'
+    VICTORY_AMBIENT_AIR          = '1.2'
     VICTORY_AMBIENT_SPECULAR     = '1'
     VICTORY_EARLY_DEPTH          = '1'
     # 8. M3-M5 upgrades: 500 Hz low-latency input, 458k NVIDIA dynamic slots, generalized safe Wave32 widening
