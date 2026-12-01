@@ -123,8 +123,9 @@ $tuned = @{
     VICTORY_LAND_THREADS         = '2'
     VICTORY_PIPELINE_WORKERS     = '4'
     VICTORY_HELPER_PRIORITY      = '1'
-    # 5. Phase 3 Sparse Texture Residency & Adaptive Mip-0 Eviction
-    VICTORY_LEVELS_ON_DEMAND     = '1'
+    # 5. Texture Residency: keep VICTORY_LEVELS_ON_DEMAND='0' so VICTORY_HELD_LEVELS stays active
+    # (saves ~4-5 GB VRAM & avoids 0-tile black terrain patches when VRAM is full; allows PC-RAM fallback)
+    VICTORY_LEVELS_ON_DEMAND     = '0'
     VICTORY_ADAPTIVE_MIPS        = $adaptiveMips
     VICTORY_LEVELS_MIN_KB        = $levelsMin
     VICTORY_TEXTURE_ROOM_PERCENT = $texRoomPct
@@ -136,7 +137,7 @@ $tuned = @{
     # 7. NVIDIA Visual Artifact Fixes (blocky water, solid black shadows, milky white indoor haze)
     VICTORY_LEAVE_OUT            = $leaveOut
     VICTORY_AMBIENT              = '0.8'
-    VICTORY_AMBIENT_AIR          = '1.2'
+    VICTORY_AMBIENT_AIR          = '0.5'
     VICTORY_AMBIENT_SPECULAR     = '1'
     VICTORY_EARLY_DEPTH          = '1'
     # 8. M3-M5 upgrades: 500 Hz low-latency input, 458k NVIDIA dynamic slots, generalized safe Wave32 widening
