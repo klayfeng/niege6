@@ -10077,6 +10077,12 @@ impl Batch {
                 spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
             }
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            if spans.is_empty() && due.is_empty() {
+                let took = started.elapsed().as_micros() as u64;
+                PREPARING[0].fetch_add(took, Ordering::Relaxed);
+                SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                return;
+            }
         }
         let ahead = !crate::watch::kept() && spans.len() > 1;
         if ahead {
@@ -10088,9 +10094,9 @@ impl Batch {
             due.len(),
             move |i| due[i].refresh(),
             spans.len(),
-            32,
+            64,
             move |start, end| {
-                let mut need = [0usize; 32];
+                let mut need = [0usize; 64];
                 let mut need_len = 0usize;
                 let mut skipped = 0u64;
                 if many {
@@ -10133,8 +10139,12 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        let total_steps: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
+        if total_steps == 0 {
+            return;
+        }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        let mut touches = Vec::with_capacity(total_steps);
         'steps: for list in runs {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
@@ -10150,20 +10160,31 @@ impl Batch {
                 });
             }
         }
-        let due: Vec<_> = written_spans(touches.into_iter())
+        let mut due: Vec<_> = written_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        if due.is_empty() {
+            return;
+        }
         let started = std::time::Instant::now();
+        {
+            let j = crate::watch::read_journal();
+            due.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
+        }
+        if due.is_empty() {
+            let ns = started.elapsed().as_nanos() as u64;
+            SPLIT[6].fetch_add(ns, Ordering::Relaxed);
+            SPLIT[9].fetch_add(ns, Ordering::Relaxed);
+            return;
+        }
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
-            }
+            Self::update(shadow, *from, *to);
         });
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);

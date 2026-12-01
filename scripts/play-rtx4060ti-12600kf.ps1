@@ -15,7 +15,7 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
     [switch]$NoFrameGen,
     [switch]$NoZeroShadow,
     [switch]$KeepWaterLight,
@@ -122,7 +122,12 @@ $tuned = @{
     VICTORY_THIN_THREADS         = '10'
     VICTORY_LAND_THREADS         = '4'
     VICTORY_WIDE_THREADS         = '8'
-    VICTORY_PIPELINE_WORKERS     = '4'
+    VICTORY_WIDE_SPIN            = '250'
+    VICTORY_WIDE_MERGE           = '1'
+    VICTORY_JOIN_PARTS           = '24'
+    VICTORY_JOIN_LISTS           = '128'
+    VICTORY_SUBMIT_FRAMES        = '2'
+    VICTORY_PIPELINE_WORKERS     = '6'
     VICTORY_HELPER_PRIORITY      = '1'
     # 5. Texture Residency: keep VICTORY_LEVELS_ON_DEMAND='0' so VICTORY_HELD_LEVELS stays active
     # (saves ~4-5 GB VRAM & avoids 0-tile black terrain patches when VRAM is full; allows PC-RAM fallback)
@@ -141,6 +146,9 @@ $tuned = @{
     #     - VICTORY_INDIRECT_MERGE=1: batch consecutive identical ExecuteIndirect draws on dense scenes
     VICTORY_SEND_BAR             = $zsOn
     VICTORY_INDIRECT_MERGE       = '1'
+    # Lower WC readback threshold from 1024 KB -> 256 KB to slash ~362 GPU compare passes/frame
+    # while preserving tiny (< 256 KB) exposure/occlusion CPU readbacks.
+    VICTORY_WC_NO_BACK_MIN_KB    = '256'
     # 7. NVIDIA Visual Artifact Fixes (blocky water, solid black shadows, milky white indoor haze)
     VICTORY_LEAVE_OUT            = $leaveOut
     VICTORY_AMBIENT              = '0.8'
