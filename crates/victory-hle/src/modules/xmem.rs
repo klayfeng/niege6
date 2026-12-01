@@ -408,6 +408,10 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// A bit per page: ever touched via [`Section::window`] or mapped/shown to the title.
+    /// Kept separate from `committed` so `SEC_COMMIT` sections still let [`arrange`] reorder
+    /// brand-new zeroed pages into one contiguous stretch for `VICTORY_PORT_CONSTANTS=1`.
+    used: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 impl Section {
@@ -435,6 +439,9 @@ impl Section {
         });
         if base == 0 {
             return None;
+        }
+        for p in index..index + n {
+            self.used[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
         }
         let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
         let mut page = index;
@@ -465,6 +472,9 @@ impl Section {
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
         let pages = index..(index + len / PAGE).min(self.pages);
+        for p in pages.clone() {
+            self.used[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+        }
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
         let done = || {
             pages.clone().all(|p| {
@@ -755,6 +765,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(init_word)).collect(),
+        used: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -1225,7 +1236,7 @@ fn arrange(base: usize, pages: &[usize]) {
         }
         return;
     }
-    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
+    let fresh = |index: usize| section.used[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
     // Which number has which slice of the section.
     let mut owner: HashMap<usize, usize> = table
         .pages

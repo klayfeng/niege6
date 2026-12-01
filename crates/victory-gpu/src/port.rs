@@ -204,7 +204,9 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
         unmap();
         return Err((4, "pages of the stretch are not committed".to_owned()));
     }
-    match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
+    let opened = crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize))
+        .or_else(|_| crate::inplace::open(device, crate::inplace::From::Region(view)));
+    match opened {
         Ok(heap) => {
             tracing::info!(
                 start = format_args!("{first:#x}"),

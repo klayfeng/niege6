@@ -118,9 +118,10 @@ $tuned = @{
     # 3. 32 GB RAM: keep small-RAM commit budgets active (prevents >32 GB commit paging) and never page physical memory to NVMe
     VICTORY_RESIDENCY_LIMITED    = '1'
     VICTORY_FILE_PHYSICAL        = '0'
-    # 4. Intel i5-12600KF (6P + 4E = 16T): keep hot list-translation on 6 P-cores, helpers below-normal on E-cores
-    VICTORY_THIN_THREADS         = '6'
-    VICTORY_LAND_THREADS         = '2'
+    # 4. Intel i5-12600KF (6P+4E = 16T): unleash 10 thin-list threads & 8 wide refresh threads to cut CPU Preparing
+    VICTORY_THIN_THREADS         = '10'
+    VICTORY_LAND_THREADS         = '4'
+    VICTORY_WIDE_THREADS         = '8'
     VICTORY_PIPELINE_WORKERS     = '4'
     VICTORY_HELPER_PRIORITY      = '1'
     # 5. Texture Residency: keep VICTORY_LEVELS_ON_DEMAND='0' so VICTORY_HELD_LEVELS stays active
