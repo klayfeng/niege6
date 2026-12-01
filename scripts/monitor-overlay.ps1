@@ -85,6 +85,12 @@ public static class Win32 {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    public static string GetWindowTitle(IntPtr hWnd) {
+        StringBuilder sb = new StringBuilder(256);
+        int len = GetWindowText(hWnd, sb, sb.Capacity);
+        return len > 0 ? sb.ToString() : "";
+    }
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
@@ -393,6 +399,16 @@ function Save-GameScreenshot([IntPtr]$hwnd, [string]$tag) {
 
 function Inspect-GameFrame([IntPtr]$hwnd) {
     try {
+        # Skip normal loading screens / black cutscene fades (<= 5 draws/frame in window title)
+        $winTitle = [FoxMonitor.Win32]::GetWindowTitle($hwnd)
+        if ($winTitle -match '(\d+)\s+draws/frame') {
+            $draws = [int]$Matches[1]
+            if ($draws -le 5) {
+                $state.BlackStreak = 0
+                $state.SameHashHits = 0
+                return
+            }
+        }
         $blackPct = 0.0
         $whitePct = 0.0
         $hash = ''

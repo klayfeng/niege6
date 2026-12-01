@@ -188,10 +188,12 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     let index = match found {
         Some(index) => index,
         None => {
-            // Under VRAM pressure, avoid growing a brand-new 64 MiB heap for large Mip-0
-            // allocations; still allow small mip-tail allocations (<= 4 tiles = 256 KiB) so
-            // textures never turn black.
-            if adaptive_mips() && count > 4 && crate::residency::vram_pressured() {
+            // Under VRAM pressure, only block growing a brand-new 64 MiB heap for huge Mip-0
+            // allocations (> 64 tiles = 4 MiB) once the pool already has >= 512 MiB (8 heaps).
+            // Never starve a small pool or block Mip 1+/packed-tail allocations (<= 64 tiles),
+            // otherwise newly streamed terrain and tarp textures get zero tiles and render black.
+            let live_heaps = pool.iter().flatten().count();
+            if adaptive_mips() && live_heaps >= 8 && count > 64 && crate::residency::vram_pressured() {
                 return None;
             }
             let desc = D3D12_HEAP_DESC {

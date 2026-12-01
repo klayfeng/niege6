@@ -106,7 +106,7 @@ if ($KeepWaterLight) {
     $leaveOut = '02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708'
 }
 
-if ($vramGB -ge 14) { $bufsAhead = '4096'; $levelsMin = '1024'; $texMax = '2048' } else { $bufsAhead = '2048'; $levelsMin = '512'; $texMax = '1024' }
+if ($vramGB -ge 14) { $bufsAhead = '2048'; $levelsMin = '1024'; $texRoomPct = '82' } else { $bufsAhead = '1536'; $levelsMin = '512'; $texRoomPct = '80' }
 if ($NoZeroShadow) { $zsOn = '0' } else { $zsOn = '1' }
 
 $tuned = @{
@@ -115,8 +115,8 @@ $tuned = @{
     VICTORY_BUFFERS_AHEAD        = $bufsAhead
     # 2. Local VRAM guard band for DLSS-SR + DLSS-FG + Reflex
     VICTORY_DLSS_VRAM_GUARD_MB   = $guardMb
-    # 3. 32 GB RAM: disable small-RAM throttling and never page physical memory to NVMe
-    VICTORY_RESIDENCY_LIMITED    = '0'
+    # 3. 32 GB RAM: keep small-RAM commit budgets active (prevents >32 GB commit paging) and never page physical memory to NVMe
+    VICTORY_RESIDENCY_LIMITED    = '1'
     VICTORY_FILE_PHYSICAL        = '0'
     # 4. Intel i5-12600KF (6P + 4E = 16T): keep hot list-translation on 6 P-cores, helpers below-normal on E-cores
     VICTORY_THIN_THREADS         = '6'
@@ -127,7 +127,7 @@ $tuned = @{
     VICTORY_LEVELS_ON_DEMAND     = '1'
     VICTORY_ADAPTIVE_MIPS        = '1'
     VICTORY_LEVELS_MIN_KB        = $levelsMin
-    VICTORY_TEXTURE_MAX          = $texMax
+    VICTORY_TEXTURE_ROOM_PERCENT = $texRoomPct
     # 6. Phase 2 Zero-Shadow Unified Backing (32 GB RAM)
     VICTORY_PORT_CONSTANTS       = $zsOn
     VICTORY_XMEM_COMMIT_SECTIONS = $zsOn
