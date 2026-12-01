@@ -141,24 +141,24 @@ cargo build --release -p victory
 ## 四、透明实时监控悬浮窗与自动诊断报告（`scripts/monitor-overlay.ps1`）
 
 ### 功能与特性
-- **不遮挡、不抢操作**：使用 Win32 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` 属性，半透明悬浮于屏幕角落，鼠标点击完全穿透，永不抢占游戏焦点。
-- **实时捕获的指标与异常**：
-  - **硬件与帧率**：通过 `nvidia-smi` 每秒采样 GPU 占用 / VRAM / 温度；监控 `victory.exe` 物理内存与提交内存；实时解析日志中的 FPS 与单帧卡顿（`< 18 FPS` 或 `>= 65 ms`）。
-  - **渲染与加载日志异常**：自动分类统计 `ShaderOrPipelineStall`（着色器/管线卡顿或 Wave32 拒收）、`TextureOrMaterialLag`（纹理/物料加载等待或空贴图）、`VramOrSharedSpill`（显存压力/PCIe 共享溢出）、`OutOfMemoryOrAlloc`、`DroppedDrawOrDesc`（描述符耗尽丢绘制）与 `DeviceLostOrTdr`。
-  - **画面像素级异常自动检测**：每秒对游戏窗口做轻量 `32×18` 网格采样，自动识别持续 3 秒以上的**黑屏（`BlackScreen`）**、**白屏/乳白过曝（`WhiteWashout`）**以及持续 4 秒以上的**画面卡死（`FrozenFrame`）**，触发时自动保存现场 PNG 截图。
-- **游戏内全局快捷键**：
-  - **`F8`（手动打标）**：肉眼看到任何方块树叶、远景模糊、异常贴图等观感问题时按一次 `F8`，立即保存当前游戏画面截图 + 这一秒的硬件与帧率快照。
-  - **`F9`（手动结束）**：提前停止监控并导出报告（正常退出游戏时也会自动导出）。
+- **不遮挡、不抢操作、不污染截图**：使用 Win32 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` 与 `WDA_EXCLUDEFROMCAPTURE`（截图与黑屏检测自动忽略悬浮窗自身），并启用 `PER_MONITOR_AWARE_V2` DPI 感知，确保 125%/150% 缩放的 1440p/4K 屏坐标精准不裁切。
+- **极低开销的实时采集**：
+  - **硬件与帧率**：启动时缓存 `nvidia-smi` 路径并按 2 秒节拍采样 GPU 占用 / VRAM / 温度；监控 `victory.exe` 物理内存、提交内存与**进程退出码（区分正常退出与 `0xC0000005` / `0xC0000409` / TDR 崩溃）**；仅追踪本次会话新生成的日志，精准解析 `host.rs` 的 FPS、单帧耗时与 CPU `preparing` 耗时，并自动统计 **平均 / P10 / 1% Low / 最低 FPS**。
+  - **渲染与加载日志异常**：自动分类统计 `ShaderOrPipelineStall`（着色器/管线卡顿或 Wave32 拒收）、`TextureOrMaterialLag`（纹理/物料加载等待或空贴图）、`VramOrSharedSpill`（显存压力/PCIe 共享溢出）、`OutOfMemoryOrAlloc`、`DroppedDrawOrDesc`（描述符耗尽丢绘制）与 `DeviceLostOrTdr`，并在报告末尾附带**退出前最后 15 行日志快照**。
+  - **零卡顿画面像素级异常检测**：每 3 秒通过原生 Win32 GDI `StretchBlt + GetDIBits` 直接缩放采样至 `32×18`（仅 2.3 KB 缓冲、不再每帧分配 4K 位图），自动识别持续**黑屏（`BlackScreen`）**、**白屏/乳白过曝（`WhiteWashout`）**与**画面卡死（`FrozenFrame`）**，触发时自动保存现场 PNG 截图。
+- **100 ms 低延迟全局快捷键（绝不漏键）**：
+  - **`F8`（手动打标）**：肉眼看到任何方块树叶、远景模糊、异常贴图等观感问题时轻点一次 `F8`，立即保存当前游戏画面截图 + 当刻硬件/帧率/CPU Preparing 快照。
+  - **`F9`（手动结束）**：提前停止监控并导出报告（正常退出或崩溃退出游戏时也会自动导出）。
 
 ### 单独启动监控脚本（可选）
 ```powershell
 .\scripts\monitor-overlay.ps1 -Corner TopLeft -Opacity 0.70
 ```
-支持参数：`-Corner TopLeft | TopRight | BottomLeft | BottomRight`、`-Opacity 0.25~0.95`、`-SampleMs 1000`。
+支持参数：`-Corner TopLeft | TopRight | BottomLeft | BottomRight`、`-Opacity 0.25~0.95`、`-SampleMs 1000`、`-ScreenSampleSec 3`、`-GpuSampleSec 2`。
 
 ### 报告输出位置
 退出游戏（或按 `F9`）后，脚本会自动打开 `%LOCALAPPDATA%\victory\telemetry\` 目录，包含：
-- `report-<时间戳>.md`：汇总性能峰值、各类异常次数及完整异常时间线（可直接发给 AI 用于精准定位与二轮代码调优）
+- `report-<时间戳>.md`：汇总硬件与驱动快照、进程退出码、平均/P10/1% Low FPS、CPU Preparing 耗时、各类异常次数、异常时间线与退出前最后 15 行日志（可直接发给 AI 用于精准定位与二轮代码调优）
 - `events-<时间戳>.json`：原始结构化事件记录
 - `shots-<时间戳>\*.png`：自动触发或按 `F8` 保存的现场截图
 
