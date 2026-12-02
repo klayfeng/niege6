@@ -617,6 +617,15 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
+/// Whether `card_steps` may read from and write to in-place (`VICTORY_PORT_CONSTANTS`
+/// / `VICTORY_ZERO_SHADOW`) title buffers directly on the GPU instead of refusing with
+/// `"no host copy holds all of it"` and falling back to a full `wait_flights` stall.
+/// Default on (`VICTORY_CARD_STEPS_INPLACE=0` turns it off for A/B comparison).
+fn allow_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_INPLACE").is_none_or(|v| v != "0"))
+}
+
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
@@ -634,7 +643,10 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+    if shadow.in_place() && !allow_in_place() {
+        return Err("host copy is in place");
+    }
+    if (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
     Ok(shadow)
@@ -928,6 +940,13 @@ impl Taken {
             to: *to,
             copy: true,
         })
+    }
+
+    /// Title-memory ranges written on the card into an in-place buffer: those do
+    /// not enter `flight.back` (since `Shadow::gpu_writes` skips copy-back for
+    /// in-place buffers), so `Line.written` tracks them here until the flight lands.
+    pub(super) fn in_place_written(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.copied.iter().filter(|(shadow, _, _)| shadow.in_place()).map(|&(_, from, to)| (from, to))
     }
 
     /// The submission has run and landed: the list and its buffer are free.
@@ -1828,5 +1847,79 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    /// `card_steps::record` copies from and into an in-place placed buffer
+    /// (`OpenExistingHeapFromAddress1` / custom L0 heap) with a non-zero `bias`,
+    /// leaving the destination title bytes updated with zero D3D12 errors.
+    #[test]
+    fn warp_record_reads_and_writes_in_place_buffer() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory as mem;
+
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        if device.cast::<ID3D12Device13>().is_err() {
+            return;
+        }
+        const K64: usize = 64 << 10;
+        // SAFETY: private allocation and D3D12 objects owned exclusively by this test.
+        unsafe {
+            let base = mem::VirtualAlloc(std::ptr::null(), 4 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            let start = base as u64 + 0x1000; // non-zero 4 KiB bias inside the first 64 KiB page
+            let len = 2 * K64 as u64;
+            let placed = crate::inplace::place_part(&device, start, len).expect("in-place buffer placed");
+            assert_eq!(placed.bias, 0x1000);
+            let src_slice = std::slice::from_raw_parts_mut((start + 0x200) as *mut u8, 512);
+            for (i, b) in src_slice.iter_mut().enumerate() {
+                *b = ((i * 13 + 7) & 0xff) as u8;
+            }
+            let expected = src_slice.to_vec();
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 4096,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut between: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut between)
+                .unwrap();
+            let between = between.unwrap();
+
+            // Read from in-place buffer at offset bias+0x200 -> between@0 -> write back into in-place buffer at bias+0x8000.
+            let reads = [(&placed.buffer, placed.bias + 0x200, 0u64, 512u64)];
+            let writes = [(&placed.buffer, placed.bias + 0x8000, 0u64, 512u64)];
+            record(true, &list, &between, &reads, &writes);
+            list.Close().unwrap();
+
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            assert_eq!(windows::Win32::System::Threading::WaitForSingleObject(event, 10_000).0, 0);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            device.GetDeviceRemovedReason().expect("device healthy after in-place card_steps record");
+
+            let dst_slice = std::slice::from_raw_parts((start + 0x8000) as *const u8, 512);
+            assert_eq!(dst_slice, expected.as_slice(), "in-place GPU copy landed at destination in title memory");
+
+            drop((between, list, allocator, queue, fence, placed));
+            mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+        }
     }
 }

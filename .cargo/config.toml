@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[target.x86_64-pc-windows-msvc]
+# Target x86-64-v3 (AVX2/FMA/BMI2), which the Xbox Series title executable already requires.
+rustflags = ["-C", "target-cpu=x86-64-v3"]

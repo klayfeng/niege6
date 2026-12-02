@@ -150,6 +150,10 @@ struct SectionHeapEntry {
 unsafe impl Send for SectionHeapEntry {}
 
 static SECTION_HEAPS: std::sync::Mutex<Vec<SectionHeapEntry>> = std::sync::Mutex::new(Vec::new());
+/// Section handles previously refused by `OpenExistingHeapFromFileMapping` (e.g. E_INVALIDARG
+/// 0x80070057), cached so subsequent buffer creations skip redundant failing kernel/D3D12 calls.
+/// Cleared in `title_memory_section_gone` when the OS handle is closed.
+static FAILED_SECTIONS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 /// Zero-shadow section stats: heaps opened, buffers placed, windows placed, bytes placed, open errors.
 static SECTION_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
@@ -157,12 +161,32 @@ fn section_is_committed(section: usize) -> bool {
     views().sections.iter().any(|&(s, _bytes, committed)| s == section && committed)
 }
 
+fn section_open_failed(section: usize) -> bool {
+    FAILED_SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).contains(&section)
+}
+
+fn note_section_open_failed(section: usize) {
+    let mut failed = FAILED_SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if !failed.contains(&section) {
+        failed.push(section);
+    }
+}
+
 fn open_section_heap(device: &ID3D12Device, section: usize) -> windows::core::Result<ID3D12Heap> {
+    if section_open_failed(section) {
+        return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
+    }
     let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = heaps.iter().find(|e| e.section == section) {
         return Ok(entry.heap.clone());
     }
-    let heap = open(device, From::Section(section))?;
+    let heap = match open(device, From::Section(section)) {
+        Ok(h) => h,
+        Err(e) => {
+            note_section_open_failed(section);
+            return Err(e);
+        }
+    };
     let n = SECTION_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 16 || n.is_power_of_two() {
         tracing::info!(
@@ -185,7 +209,7 @@ pub(crate) fn place_section_for(start: u64, len: u64, window: bool) -> Option<Pl
     let end = start.checked_add(len)?.next_multiple_of(K64 as u64);
     let bytes = end - at;
     let (first, _stretch_bytes, section, stretch_offset) = stretch(at as usize, bytes as usize)?;
-    if !section_is_committed(section) {
+    if !section_is_committed(section) || section_open_failed(section) {
         return None;
     }
     let host = crate::host::host()?;
@@ -434,6 +458,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
     SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.section != section);
+    FAILED_SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&s| s != section);
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
@@ -1634,5 +1659,15 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn failed_section_cache_clears_when_section_goes() {
+        let sec = 0xDEAD_BEEFusize;
+        assert!(!section_open_failed(sec));
+        note_section_open_failed(sec);
+        assert!(section_open_failed(sec));
+        title_memory_section_gone(sec);
+        assert!(!section_open_failed(sec));
     }
 }

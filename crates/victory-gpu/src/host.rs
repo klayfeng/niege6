@@ -6297,6 +6297,7 @@ impl Host {
                     *lists += flight.order.len().max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
                     ranges.extend(flight.texture_back_ranges.iter().copied());
+                    ranges.extend(flight.own.iter().flat_map(card_steps::Taken::in_place_written));
                 }
             }
             join_ranges(written, ranges);
@@ -6519,7 +6520,8 @@ impl Host {
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
+                    .chain(sent.texture_back_ranges.iter().copied())
+                    .chain(sent.own.iter().flat_map(card_steps::Taken::in_place_written)),
             );
             *flying += order.len();
             *target = *submitted;
@@ -6583,7 +6585,8 @@ impl Host {
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
+                    .chain(sent.texture_back_ranges.iter().copied())
+                    .chain(sent.own.iter().flat_map(card_steps::Taken::in_place_written)),
             );
             *flying += 1;
             *target = *submitted;

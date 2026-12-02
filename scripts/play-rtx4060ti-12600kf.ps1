@@ -130,6 +130,9 @@ $tuned = @{
     VICTORY_LATE_WAIT_LISTS      = '512'
     VICTORY_PLACED_ORDER         = '1'
     VICTORY_PLACED_READS         = '1'
+    VICTORY_CARD_STEPS_INPLACE   = '1'
+    # Disable CARD_AWAKE dummy 500Hz GPU keep-alive dispatches (measured -1.6 fps on RTX 40-series)
+    VICTORY_CARD_AWAKE           = '0'
     VICTORY_ASYNC_PRESENT        = '1'
     VICTORY_PIPELINE_WORKERS     = '6'
     VICTORY_HELPER_PRIORITY      = '1'

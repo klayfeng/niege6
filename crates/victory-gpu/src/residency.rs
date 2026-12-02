@@ -132,12 +132,12 @@ fn next_vram_pressure(was: bool, local_budget: u64, local_used: u64, shared_used
     if high_vram {
         if was {
             local_used >= local_budget * 80 / 100
-                || (local_used >= local_budget * 65 / 100 && shared_used >= 2048 * MIB)
-                || shared_used >= 4608 * MIB
+                || (local_used >= local_budget * 70 / 100 && shared_used >= 3072 * MIB)
+                || shared_used >= 5632 * MIB
         } else {
             local_used >= local_budget * 88 / 100
-                || (local_used >= local_budget * 72 / 100 && shared_used >= 3072 * MIB)
-                || shared_used >= 6144 * MIB
+                || (local_used >= local_budget * 78 / 100 && shared_used >= 4096 * MIB)
+                || shared_used >= 7680 * MIB
         }
     } else if was {
         local_used >= local_budget * 74 / 100
@@ -287,10 +287,17 @@ mod tests {
         assert!(next_vram_pressure(true, budget_8g, budget_8g * 60 / 100, 1024 * MIB));
         assert!(!next_vram_pressure(true, budget_8g, budget_8g * 55 / 100, 512 * MIB));
 
-        // 16 GB card: normal 1.6 GiB upload/staging shared memory with low local VRAM must NOT throttle
+        // 16 GB card: normal 1.6-3.0 GiB upload/staging shared memory with moderate local VRAM must NOT throttle,
+        // and transient initial-load shared spikes must recover once shared usage settles below 5.5 GiB.
         let budget_16g = 14 * GIB;
         assert!(!next_vram_pressure(false, budget_16g, 2 * GIB, 1600 * MIB));
-        assert!(next_vram_pressure(false, budget_16g, budget_16g * 75 / 100, 3200 * MIB));
+        assert!(!next_vram_pressure(false, budget_16g, budget_16g * 68 / 100, 3500 * MIB));
+        assert!(next_vram_pressure(false, budget_16g, budget_16g * 79 / 100, 4200 * MIB));
         assert!(next_vram_pressure(false, budget_16g, budget_16g * 89 / 100, 512 * MIB));
+        assert!(next_vram_pressure(false, budget_16g, 9 * GIB, 7800 * MIB));
+        // Recovers once local < 70% and shared < 5.5 GiB (or local < 80% and shared < 3 GiB)
+        assert!(next_vram_pressure(true, budget_16g, budget_16g * 72 / 100, 3200 * MIB));
+        assert!(!next_vram_pressure(true, budget_16g, budget_16g * 68 / 100, 2600 * MIB));
+        assert!(!next_vram_pressure(true, budget_16g, budget_16g * 75 / 100, 2500 * MIB));
     }
 }
