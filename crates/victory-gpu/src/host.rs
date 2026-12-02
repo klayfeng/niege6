@@ -10067,7 +10067,7 @@ impl Batch {
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
-        const FEW: usize = 2048;
+        const FEW: usize = 256;
         let mut spans = spans;
         let many = spans.len() > FEW;
         if !many {

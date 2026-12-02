@@ -127,6 +127,9 @@ $tuned = @{
     VICTORY_JOIN_PARTS           = '24'
     VICTORY_JOIN_LISTS           = '128'
     VICTORY_SUBMIT_FRAMES        = '2'
+    VICTORY_LATE_WAIT_LISTS      = '512'
+    VICTORY_PLACED_ORDER         = '1'
+    VICTORY_PLACED_READS         = '1'
     VICTORY_ASYNC_PRESENT        = '1'
     VICTORY_PIPELINE_WORKERS     = '6'
     VICTORY_HELPER_PRIORITY      = '1'
@@ -138,12 +141,13 @@ $tuned = @{
     VICTORY_TEXTURE_ROOM_PERCENT = $texRoomPct
     # 6. Phase 2 Zero-Shadow Unified Backing (32 GB RAM)
     VICTORY_PORT_CONSTANTS       = $zsOn
-    VICTORY_PORT_64BIT           = $zsOn
+    # Keep 64-bit GPU buffers in 288 GB/s local GDDR6 VRAM (PORT_64BIT=1 forces 408-703 MB over PCIe 4.0 x8)
+    VICTORY_PORT_64BIT           = '0'
     VICTORY_FAST_MEMORY          = '1'
     VICTORY_XMEM_COMMIT_SECTIONS = $zsOn
     VICTORY_ZERO_SHADOW          = $zsOn
     VICTORY_WC_BAR               = $zsOn
-    VICTORY_WC_BAR_MIN_KB        = '1024'
+    VICTORY_WC_BAR_MIN_KB        = '256'
     # 6b. GPU-bound throughput wins (now that Zero-Shadow 185MB cleared CPU bottleneck to ~21 ms):
     #     - VICTORY_SEND_BAR=1: route drawing-queue upload copies over 16GB ReBAR (~5 ms pure GPU saved)
     #     - VICTORY_INDIRECT_MERGE=1: batch consecutive identical ExecuteIndirect draws on dense scenes
