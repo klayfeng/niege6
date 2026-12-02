@@ -93,7 +93,7 @@ fn limit_64bit() -> u64 {
         std::env::var("VICTORY_PORT_64BIT_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(2048)
+            .unwrap_or(3072)
             .clamp(256, 8192)
             << 20
     })
@@ -137,7 +137,7 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
     }
     // 64-bit Zero-Shadow: port dynamic/medium buffers (<= 4 MiB) in place while leaving
     // giant (> 4 MiB) read-heavy static meshes in local VRAM.
-    on_64bit() && len <= (4 << 20)
+    on_64bit() && len <= (8 << 20)
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the

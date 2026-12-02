@@ -10067,7 +10067,7 @@ impl Batch {
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
-        const FEW: usize = 256;
+        const FEW: usize = 2048;
         let mut spans = spans;
         let many = spans.len() > FEW;
         if !many {
@@ -10886,6 +10886,117 @@ struct Presenter {
 /// refresh (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`; `VICTORY_TEARING=0`: not). Without it
 /// a focused window's present (independent flip) waits for the refresh. Port of
 /// VIctory-NVIDIA 8fc22547 (author trustno1-coder): about 2 fps more there.
+/// `VICTORY_ASYNC_PRESENT=1`: decouples blocking `IDXGISwapChain::Present` (30-49 ms under
+/// DLSS Frame Generation) onto a single persistent OS thread so `queue::behind` immediately
+/// prepares & submits frame N+1 in parallel instead of stalling between frames.
+fn async_present_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ASYNC_PRESENT").is_ok_and(|v| v.trim() == "1"))
+}
+
+static ASYNC_PRESENT_TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+struct AsyncPresentJob {
+    swap_chain: IDXGISwapChain3,
+    texture: ID3D12Resource,
+    state_u32: u32,
+    overlay: Option<(ID3D12Resource, u32)>,
+    size: [u32; 2],
+    frame: u64,
+}
+
+// SAFETY: D3D12 resources and DXGI swap chains are COM pointers handed exclusively to our
+// single persistent `"victory-present"` thread while `busy` prevents concurrent swapchain access.
+unsafe impl Send for AsyncPresentJob {}
+
+struct AsyncPresentState {
+    job: Option<AsyncPresentJob>,
+    busy: bool,
+}
+
+struct AsyncPresentChannel {
+    state: Mutex<AsyncPresentState>,
+    wake_worker: std::sync::Condvar,
+    wake_caller: std::sync::Condvar,
+}
+
+fn async_present_channel() -> &'static AsyncPresentChannel {
+    static CH: OnceLock<AsyncPresentChannel> = OnceLock::new();
+    static WORKER: OnceLock<()> = OnceLock::new();
+    let ch = CH.get_or_init(|| AsyncPresentChannel {
+        state: Mutex::new(AsyncPresentState { job: None, busy: false }),
+        wake_worker: std::sync::Condvar::new(),
+        wake_caller: std::sync::Condvar::new(),
+    });
+    WORKER.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("victory-present".to_owned()).spawn(move || {
+            loop {
+                let job = {
+                    let mut st = ch.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.job.is_none() {
+                        st = ch.wake_worker.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    st.job.take()
+                };
+                if let Some(job) = job {
+                    let overlay_ref = job.overlay.as_ref().map(|(o, s)| (o, *s));
+                    let presenting = crate::streamline::present_begins(
+                        job.frame,
+                        crate::streamline::Planes {
+                            base: (&job.texture, job.state_u32),
+                            overlay: overlay_ref,
+                            size: job.size,
+                        },
+                    );
+                    let called = crate::streamline::present_called(&presenting);
+                    let allow_tearing = ASYNC_PRESENT_TEARING.load(Ordering::Relaxed);
+                    // SAFETY: exclusive swapchain access while `busy == true` on our single present thread.
+                    let shown = unsafe {
+                        job.swap_chain.Present(
+                            0,
+                            if allow_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) },
+                        )
+                    };
+                    if shown.is_err() && allow_tearing {
+                        tracing::warn!(error = ?shown, "a present shown at once was refused: frames wait for the refresh from here on");
+                        ASYNC_PRESENT_TEARING.store(false, Ordering::Relaxed);
+                        // SAFETY: fallback present without tearing flag.
+                        let _ = unsafe { job.swap_chain.Present(0, DXGI_PRESENT(0)) };
+                    }
+                    crate::streamline::present_returned(called);
+                    crate::streamline::present_ends(presenting);
+                    let mut st = ch.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.busy = false;
+                    ch.wake_caller.notify_all();
+                }
+            }
+        });
+    });
+    ch
+}
+
+fn async_present_wait_idle() {
+    if !async_present_on() {
+        return;
+    }
+    let ch = async_present_channel();
+    let mut st = ch.state.lock().unwrap_or_else(|e| e.into_inner());
+    while st.busy {
+        st = ch.wake_caller.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn async_present_submit(job: AsyncPresentJob) {
+    let ch = async_present_channel();
+    let mut st = ch.state.lock().unwrap_or_else(|e| e.into_inner());
+    while st.busy {
+        st = ch.wake_caller.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+    st.busy = true;
+    st.job = Some(job);
+    ch.wake_worker.notify_one();
+}
+
 fn tearing(factory: &IDXGIFactory2) -> bool {
     if std::env::var("VICTORY_TEARING").is_ok_and(|v| v.trim() == "0") {
         return false;
@@ -11470,6 +11581,7 @@ impl Host {
             format
         };
         let (width, height) = (desc.Width as u32, desc.Height);
+        async_present_wait_idle();
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -11739,25 +11851,40 @@ impl Host {
             // A first start's frames that lack the pipelines being made: the
             // last whole picture stays (`crate::pipeline::hold_present`).
             if !crate::pipeline::hold_present() {
-                // Frame generation: the frame's markers, constants and tags.
-                let presenting = crate::streamline::present_begins(
-                    frame,
-                    crate::streamline::Planes {
-                        base: (texture, state_u32),
-                        overlay: overlay.filter(|_| composed),
+                if async_present_on() {
+                    if !ASYNC_PRESENT_TEARING.load(Ordering::Relaxed) {
+                        p.presents_tearing = false;
+                    }
+                    ASYNC_PRESENT_TEARING.store(p.presents_tearing, Ordering::Relaxed);
+                    async_present_submit(AsyncPresentJob {
+                        swap_chain: p.swap_chain.clone(),
+                        texture: texture.clone(),
+                        state_u32,
+                        overlay: overlay.filter(|_| composed).map(|(o, s)| (o.clone(), s)),
                         size: [width, height],
-                    },
-                );
-                let called = crate::streamline::present_called(&presenting);
-                let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
-                if shown.is_err() && p.presents_tearing {
-                    // Refused (full screen, say): at the next refresh from here on.
-                    tracing::warn!(error = ?shown, "a present shown at once was refused: frames wait for the refresh from here on");
-                    p.presents_tearing = false;
-                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                        frame,
+                    });
+                } else {
+                    // Frame generation: the frame's markers, constants and tags.
+                    let presenting = crate::streamline::present_begins(
+                        frame,
+                        crate::streamline::Planes {
+                            base: (texture, state_u32),
+                            overlay: overlay.filter(|_| composed),
+                            size: [width, height],
+                        },
+                    );
+                    let called = crate::streamline::present_called(&presenting);
+                    let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+                    if shown.is_err() && p.presents_tearing {
+                        // Refused (full screen, say): at the next refresh from here on.
+                        tracing::warn!(error = ?shown, "a present shown at once was refused: frames wait for the refresh from here on");
+                        p.presents_tearing = false;
+                        let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                    }
+                    crate::streamline::present_returned(called);
+                    crate::streamline::present_ends(presenting);
                 }
-                crate::streamline::present_returned(called);
-                crate::streamline::present_ends(presenting);
             }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
@@ -11775,6 +11902,7 @@ impl Host {
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
+        async_present_wait_idle();
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }

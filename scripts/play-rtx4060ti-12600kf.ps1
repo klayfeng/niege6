@@ -127,6 +127,7 @@ $tuned = @{
     VICTORY_JOIN_PARTS           = '24'
     VICTORY_JOIN_LISTS           = '128'
     VICTORY_SUBMIT_FRAMES        = '2'
+    VICTORY_ASYNC_PRESENT        = '1'
     VICTORY_PIPELINE_WORKERS     = '6'
     VICTORY_HELPER_PRIORITY      = '1'
     # 5. Texture Residency: keep VICTORY_LEVELS_ON_DEMAND='0' so VICTORY_HELD_LEVELS stays active
