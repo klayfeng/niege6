@@ -175,11 +175,25 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 struct Through {
-    buffer: ID3D12Resource,
+    buffer: Option<ID3D12Resource>,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+}
+
+fn direct_pair(written: i32, read: i32) -> bool {
+    const R32_UINT: i32 = 42;
+    const R32_SINT: i32 = 43;
+    const R9G9B9E5: i32 = 67;
+    matches!(written, R32_UINT | R32_SINT) && read == R9G9B9E5
+}
+
+/// Copy `R32_UINT`/`R32_SINT` -> `R9G9B9E5` aliased views directly texture-to-texture instead of
+/// staging through an intermediate buffer (`VICTORY_ALIAS_DIRECT=0` disables; saves ~1.7-2.6 ms GPU).
+fn alias_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_DIRECT").is_none_or(|v| v != "0"))
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -273,15 +287,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                    return false;
+                let direct = direct_pair(of_from.Format.0, of_to.Format.0) && alias_direct();
+                let buffer = if direct {
+                    None
+                } else {
+                    let Some(buffer) = host.uav_buffer(bytes[0]) else {
+                        return false;
+                    };
+                    crate::host::name(&buffer, || {
+                        format!(
+                            "alias copy {}x{} f{} to f{}",
+                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                        )
+                    });
+                    Some(buffer)
                 };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
@@ -290,6 +310,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts,
                     written_as = of_from.Format.0,
                     read_as = of_to.Format.0,
+                    direct,
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
@@ -330,40 +351,52 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             SubresourceIndex: index as u32,
         },
     };
-    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
-    };
-    let (common, read, written) = (
-        D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_COPY_SOURCE,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-    );
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
-    unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
+    if let Some(buffer) = through.buffer.as_ref() {
+        let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: *row,
+            },
+        };
+        let (common, read, written) = (
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+        // SAFETY: an open list and live resources; the buffer is as big as
+        // the footprints and rests in the common state between copies.
+        unsafe {
             list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
-        }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
+                .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
+            for (index, (of_written, _)) in through.parts.iter().enumerate() {
+                list.list
+                    .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+            }
             list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+                .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
+            for (index, (_, of_read)) in through.parts.iter().enumerate() {
+                list.list
+                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            }
+            list.list
+                .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+        list.keep(buffer);
+    } else {
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("alias direct of {source:?} into {placed:?}"));
+        // SAFETY: an open list and live textures in COPY_SOURCE / COPY_DEST with matching layouts.
+        unsafe {
+            for index in 0..through.parts.len() {
+                list.list
+                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
+            }
+        }
     }
-    list.keep(&through.buffer);
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -730,7 +763,59 @@ fn once() -> bool {
 /// lanes of folded multiplications over 64 bytes at a time. (Not a
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+unsafe fn digest_aes(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::{
+        __m128i, _mm_aesenc_si128, _mm_loadu_si128, _mm_set_epi64x, _mm_storeu_si128, _mm_xor_si128,
+    };
+    // SAFETY: AES-NI & SSE2 verified by caller; all loads/stores are 16-byte in-bounds.
+    unsafe {
+        let key = |i: u64| {
+            let x = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let lo = (x ^ x >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let hi = (x ^ x >> 31).wrapping_mul(0x94d0_49bb_1331_11eb);
+            _mm_set_epi64x((hi ^ hi >> 32) as i64, (lo ^ lo >> 32) as i64)
+        };
+        let mut lane: [__m128i; 8] = std::array::from_fn(|i| key(i as u64));
+        let mut absorb = |block: &[u8; 128]| {
+            let at = block.as_ptr().cast::<__m128i>();
+            for (i, one) in lane.iter_mut().enumerate() {
+                *one = _mm_aesenc_si128(*one, _mm_loadu_si128(at.add(i)));
+            }
+        };
+        let mut blocks = bytes.chunks_exact(128);
+        for block in &mut blocks {
+            absorb(block.try_into().unwrap_or(&[0; 128]));
+        }
+        let rest = blocks.remainder();
+        let mut last = [0u8; 128];
+        last[..rest.len()].copy_from_slice(rest);
+        absorb(&last);
+        let mut met = _mm_set_epi64x(bytes.len() as i64, !(bytes.len() as i64));
+        for (i, one) in lane.iter().enumerate() {
+            let own = _mm_aesenc_si128(
+                _mm_aesenc_si128(*one, key(8 + i as u64)),
+                key(16 + i as u64),
+            );
+            met = _mm_xor_si128(met, own);
+        }
+        let met = _mm_aesenc_si128(_mm_aesenc_si128(met, key(24)), key(25));
+        let mut out = [0u8; 16];
+        _mm_storeu_si128(out.as_mut_ptr().cast(), met);
+        Digest(u128::from_le_bytes(out))
+    }
+}
+
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HAS_AES.get_or_init(|| std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse2")) {
+            // SAFETY: runtime feature check passed.
+            return unsafe { digest_aes(bytes) };
+        }
+    }
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,

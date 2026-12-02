@@ -1224,7 +1224,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!(software, "host D3D12 device ready");
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -1243,7 +1243,9 @@ fn create() -> windows::core::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
-        })
+        };
+        host.reserve_local_vram();
+        Ok(host)
     }
 }
 
@@ -2381,6 +2383,14 @@ fn scratch_wb() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_WB").is_none_or(|v| v != "0"))
 }
 
+/// Places list scratch chunks in ReBAR GPU-upload VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`) when
+/// `VICTORY_SCRATCH_CARD=1` and local VRAM has headroom (< 85% budget), falling back to host
+/// upload memory otherwise (mandy: -1.94 ms GPU / -1.87 ms frame on RTX 4060 Ti 16 GB).
+fn scratch_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_CARD").is_some_and(|v| v == "1"))
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -2391,10 +2401,17 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = if scratch_wb() {
-        host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?
+    let rebar = if scratch_card()
+        && host.video_memory().is_none_or(|[budget, used, ..]| budget > 0 && used.saturating_add(size) < budget / 100 * 85)
+    {
+        host.mapped_card_buffer(size, false)
     } else {
-        host.upload_buffer(size)?
+        None
+    };
+    let (buffer, data) = match rebar {
+        Some(buf) => buf,
+        None if scratch_wb() => host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?,
+        None => host.upload_buffer(size)?,
     };
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
@@ -2983,6 +3000,42 @@ struct Deferred {
 }
 
 impl Deferred {
+    /// Clears all per-recording collections while keeping heap capacities (capped at 4096)
+    /// so resetting a host list avoids repeated allocator churn (ReVIctory 925ac0a).
+    fn clear_for_reuse(&mut self) {
+        const CAP_MOST: usize = 4096;
+        let held_count = (self.uploads.len() + self.pooled_uploads.len()) as u64;
+        if held_count > 0 {
+            ALIVE[6].fetch_sub(held_count, Ordering::Relaxed);
+        }
+        if self.upload_bytes > 0 {
+            ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+            self.upload_bytes = 0;
+        }
+        self.copies.clear();
+        if self.copies.capacity() > CAP_MOST { self.copies.shrink_to(CAP_MOST); }
+        self.uploads.clear();
+        self.pooled_uploads.clear();
+        self.plane_uploads.clear();
+        self.prelude_uploads.clear();
+        self.kept.clear();
+        if self.kept.capacity() > CAP_MOST { self.kept.shrink_to(CAP_MOST); }
+        self.bound.clear();
+        self.refreshed.clear();
+        if self.refreshed.capacity() > CAP_MOST { self.refreshed.shrink_to(CAP_MOST); }
+        self.gpu_written.clear();
+        if self.gpu_written.capacity() > CAP_MOST { self.gpu_written.shrink_to(CAP_MOST); }
+        self.filled.clear();
+        if self.filled.capacity() > CAP_MOST { self.filled.shrink_to(CAP_MOST); }
+        self.textures.clear();
+        self.writes.clear();
+        self.backs.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -6983,7 +7036,7 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
@@ -6992,6 +7045,7 @@ impl Host {
                 upcheck::at_rest(self);
             }
             sweep();
+            self.reserve_local_vram();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
@@ -7935,7 +7989,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear_for_reuse();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
@@ -10065,24 +10119,50 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // Pre-filter spans known to copy nothing BEFORE `watch::ask_ahead` (parallel when > 256)
+        // so ~85% of no-op ranges are never sent to the write watch.
         const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            let all = spans.len();
+        let all = spans.len();
+        if all <= FEW {
+            let j = crate::watch::read_journal();
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
+        } else {
+            let shared = std::sync::Arc::new(std::mem::take(&mut spans));
+            let nothing: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>> =
+                std::sync::Arc::new((0..all).map(|_| std::sync::atomic::AtomicBool::new(false)).collect());
             {
-                let j = crate::watch::read_journal();
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
+                let (shared, nothing) = (shared.clone(), nothing.clone());
+                crate::shadow::wide_chunks(
+                    0,
+                    |_| {},
+                    all,
+                    64,
+                    move |start, end| {
+                        let j = crate::watch::read_journal();
+                        for i in start..end {
+                            let (shadow, from, to) = &shared[i];
+                            if shadow.nothing_new_in(&j, *from, *to - *from) {
+                                nothing[i].store(true, Ordering::Relaxed);
+                            }
+                        }
+                    },
+                );
             }
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-            if spans.is_empty() && due.is_empty() {
-                let took = started.elapsed().as_micros() as u64;
-                PREPARING[0].fetch_add(took, Ordering::Relaxed);
-                SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                return;
-            }
+            spans = std::sync::Arc::try_unwrap(shared).unwrap_or_else(|s| (*s).clone());
+            let mut at = 0usize;
+            spans.retain(|_| {
+                let keep = !nothing[at].load(Ordering::Relaxed);
+                at += 1;
+                keep
+            });
+        }
+        FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        if spans.is_empty() && due.is_empty() {
+            let took = started.elapsed().as_micros() as u64;
+            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
         }
         let ahead = !crate::watch::kept() && spans.len() > 1;
         if ahead {
@@ -10096,29 +10176,7 @@ impl Batch {
             spans.len(),
             64,
             move |start, end| {
-                let mut need = [0usize; 64];
-                let mut need_len = 0usize;
-                let mut skipped = 0u64;
-                if many {
-                    let j = crate::watch::read_journal();
-                    for (offset, (shadow, from, to)) in spans[start..end].iter().enumerate() {
-                        if shadow.nothing_new_in(&j, *from, *to - *from) {
-                            skipped += 1;
-                        } else {
-                            need[need_len] = start + offset;
-                            need_len += 1;
-                        }
-                    }
-                } else {
-                    for idx in start..end {
-                        need[need_len] = idx;
-                        need_len += 1;
-                    }
-                }
-                if skipped > 0 {
-                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                }
-                for &idx in &need[..need_len] {
+                for idx in start..end {
                     let (shadow, from, to) = &spans[idx];
                     Self::update(shadow, *from, *to);
                 }
@@ -12109,6 +12167,56 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Adaptive sweep interval (`VICTORY_SWEEP_EVERY_MS`, default 15000 ms while unpressured;
+    /// drops to 1500 ms under RAM/VRAM pressure so idle sessions avoid 36-82 ms periodic settle stutters).
+    fn sweep_every_ms(&self) -> u64 {
+        static BASE: OnceLock<u64> = OnceLock::new();
+        let base = *BASE.get_or_init(|| {
+            std::env::var("VICTORY_SWEEP_EVERY_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(15_000)
+                .max(500)
+        });
+        if crate::residency::pressured() {
+            base.min(1500)
+        } else if let Some([budget, used, ..]) = self.video_memory()
+            && budget > 0
+            && used.saturating_mul(100) >= budget.saturating_mul(90)
+        {
+            base.min(1500)
+        } else {
+            base
+        }
+    }
+
+    /// Requests WDDM local VRAM reservation via `IDXGIAdapter3::SetVideoMemoryReservation`
+    /// (`VICTORY_VRAM_RESERVE=0` disables) so background apps are evicted before our working set.
+    pub(crate) fn reserve_local_vram(&self) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_RESERVE").is_none_or(|v| v != "0")) {
+            return;
+        }
+        let Some(adapter) = self.adapter.as_ref() else {
+            return;
+        };
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: plain DXGI query on live adapter.
+        if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own) }.is_err() {
+            return;
+        }
+        let want = own.AvailableForReservation.min(own.Budget.saturating_mul(9) / 10);
+        if want == 0 {
+            return;
+        }
+        // 64 MiB hysteresis to avoid churning WDDM reservation calls.
+        let diff = want.abs_diff(own.CurrentReservation);
+        if diff >= (64 << 20) || own.CurrentReservation == 0 {
+            // SAFETY: valid local segment reservation within AvailableForReservation.
+            let _ = unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want) };
+        }
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.

@@ -94,8 +94,39 @@ pub(crate) fn order() -> Vec<u8> {
 pub(crate) fn prime(device: &ID3D12Device) {
     if on() {
         let made = sync(device, &[]);
+        let at_start = MADE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.known.clone()).unwrap_or_default();
+        let _ = AT_START.set(at_start);
         tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
     }
+}
+
+static AT_START: OnceLock<HashSet<Words>> = OnceLock::new();
+
+/// Whether every static sampler in `samplers` was created at device init by [`prime`],
+/// allowing the pipeline to be stored in and loaded from `ID3D12PipelineLibrary1`
+/// (`VICTORY_LIBRARY_PRIMED=0` disables).
+pub(crate) fn primed(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !on() || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_PRIMED").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let Some(at_start) = AT_START.get() else { return false };
+    samplers.iter().all(|s| at_start.contains(&desc_words(s)))
+}
+
+fn desc_words(s: &D3D12_STATIC_SAMPLER_DESC) -> Words {
+    [
+        s.Filter.0 as u32,
+        s.AddressU.0 as u32,
+        s.AddressV.0 as u32,
+        s.AddressW.0 as u32,
+        s.MipLODBias.to_bits(),
+        s.MaxAnisotropy,
+        s.ComparisonFunc.0 as u32,
+        s.BorderColor.0 as u32,
+        s.MinLOD.to_bits(),
+        s.MaxLOD.to_bits(),
+    ]
 }
 
 /// A shader with these static samplers is about to get a pipeline, or was

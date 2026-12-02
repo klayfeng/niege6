@@ -152,6 +152,11 @@ $tuned = @{
     #     - VICTORY_SEND_BAR=1: route drawing-queue upload copies over 16GB ReBAR (~5 ms pure GPU saved)
     #     - VICTORY_INDIRECT_MERGE=1: batch consecutive identical ExecuteIndirect draws on dense scenes
     VICTORY_SEND_BAR             = $zsOn
+    VICTORY_SCRATCH_CARD         = $zsOn
+    VICTORY_ALIAS_DIRECT         = '1'
+    VICTORY_VRAM_RESERVE         = '1'
+    VICTORY_LIBRARY_PRIMED       = '1'
+    VICTORY_SWEEP_EVERY_MS       = '15000'
     VICTORY_INDIRECT_MERGE       = '1'
     # Lower WC readback threshold from 1024 KB -> 256 KB to slash ~362 GPU compare passes/frame
     # while preserving tiny (< 256 KB) exposure/occlusion CPU readbacks.

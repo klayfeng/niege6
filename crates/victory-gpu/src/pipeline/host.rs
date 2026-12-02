@@ -602,7 +602,7 @@ impl HostPipeline {
         };
         // Not from the library if it has static samplers (their places in the
         // driver's table differ between runs: `library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty() && !super::samplers::primed(&samplers));
         let dxil = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice())
         };

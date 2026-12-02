@@ -1947,6 +1947,27 @@ impl Blocks {
     fn len(&self) -> usize {
         self.0.values().flat_map(|piece| piece.iter()).map(|word| word.count_ones() as usize).sum()
     }
+
+    /// Word-at-a-time check that every block in `[first, last)` is present (64 blocks per u64).
+    fn all(&self, first: usize, last: usize) -> bool {
+        let mut block = first;
+        while block < last {
+            let Some(piece) = self.0.get(&(block / Blocks::IN_PIECE)) else {
+                return false;
+            };
+            let base = block / Blocks::IN_PIECE * Blocks::IN_PIECE;
+            let piece_end = (base + Blocks::IN_PIECE).min(last);
+            while block < piece_end {
+                let at = block / 64 * 64;
+                let mask = in_word(at, block, piece_end);
+                if piece[(at - base) / 64] & mask != mask {
+                    return false;
+                }
+                block = (at + 64).min(piece_end);
+            }
+        }
+        true
+    }
 }
 
 /// Of the 64 blocks from `at` on, those in `[from, to)`, a bit each.
@@ -2399,7 +2420,7 @@ fn guard_locked(
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
+        if g.clean.all(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);

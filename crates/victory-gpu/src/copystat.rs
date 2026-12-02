@@ -138,7 +138,7 @@ const COUNTERS: usize = 80;
 struct Bank<const N: usize>([AtomicU64; N]);
 
 /// The sets.
-const BANKS: usize = 32;
+const BANKS: usize = 128;
 
 static COUNT: [Bank<COUNTERS>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; COUNTERS]) }; BANKS];
 
@@ -331,8 +331,64 @@ fn block_class(size: usize) -> usize {
     }
 }
 
+/// Per-thread batch for small-block (< 64 KiB) allocator counters, flushing every 64 ops
+/// to cut global atomic RMWs by ~64x (ReVIctory 925ac0a).
+struct OwnBatch {
+    bytes: [i64; 2],
+    count: [i64; 2],
+    ops: u32,
+}
+
+impl OwnBatch {
+    const fn new() -> Self {
+        Self { bytes: [0; 2], count: [0; 2], ops: 0 }
+    }
+    #[inline]
+    fn flush(&mut self) {
+        let own = &OWN[bank()].0;
+        for c in 0..2 {
+            let b = self.bytes[c];
+            if b > 0 {
+                own[c].fetch_add(b as u64, Relaxed);
+            } else if b < 0 {
+                own[c].fetch_sub((-b) as u64, Relaxed);
+            }
+            let n = self.count[c];
+            if n > 0 {
+                own[4 + c].fetch_add(n as u64, Relaxed);
+            } else if n < 0 {
+                own[4 + c].fetch_sub((-n) as u64, Relaxed);
+            }
+            self.bytes[c] = 0;
+            self.count[c] = 0;
+        }
+        self.ops = 0;
+    }
+}
+
 fn own(size: usize, made: bool) {
     let class = block_class(size);
+    if class < 2 {
+        thread_local!(static BATCH: std::cell::Cell<OwnBatch> = const { std::cell::Cell::new(OwnBatch::new()) });
+        let ok = BATCH.try_with(|cell| {
+            let mut b = cell.replace(OwnBatch::new());
+            if made {
+                b.bytes[class] += size as i64;
+                b.count[class] += 1;
+            } else {
+                b.bytes[class] -= size as i64;
+                b.count[class] -= 1;
+            }
+            b.ops += 1;
+            if b.ops >= 64 {
+                b.flush();
+            }
+            cell.set(b);
+        });
+        if ok.is_ok() {
+            return;
+        }
+    }
     let own = &OWN[bank()].0;
     if made {
         own[class].fetch_add(size as u64, Relaxed);
