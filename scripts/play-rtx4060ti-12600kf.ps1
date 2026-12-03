@@ -29,9 +29,19 @@ param(
     [ValidateRange(0, 1000)][int]$Fps = 60,
     [switch]$PrepareOnly,
     [switch]$NoPrepare,
+    [string]$LodScale = '',
+    [string]$GrassLod = '',
+    [string]$Aniso = '',
+    [string]$MotionBlur = '',
+    [string]$RtDynamicShadows = '',
+    [string]$StreamlineDir = '',
     [hashtable]$More = @{}
 )
 $ErrorActionPreference = 'Stop'
+
+if (-not [string]::IsNullOrWhiteSpace($StreamlineDir)) {
+    $env:VICTORY_STREAMLINE_DIR = $StreamlineDir
+}
 
 # Detect RTX 4060 Ti VRAM (8 GB vs 16 GB) from driver registry (WMI AdapterRAM caps at 4 GB).
 $vramGB = 8
@@ -54,6 +64,11 @@ if (Test-Path -LiteralPath $dataDir) {
         $xmlText = [IO.File]::ReadAllText($origFile)
         if (-not $StockGraphics) {
             if ($vramGB -ge 14) { $lod = '1.000000'; $grass = '0.850000' } else { $lod = '0.900000'; $grass = '0.750000' }
+            if (-not [string]::IsNullOrWhiteSpace($LodScale)) { $lod = $LodScale }
+            if (-not [string]::IsNullOrWhiteSpace($GrassLod)) { $grass = $GrassLod }
+            $anisoVal = if (-not [string]::IsNullOrWhiteSpace($Aniso)) { $Aniso } else { '16' }
+            $blurVal = if (-not [string]::IsNullOrWhiteSpace($MotionBlur)) { $MotionBlur } else { 'false' }
+            $rtShadowVal = if (-not [string]::IsNullOrWhiteSpace($RtDynamicShadows)) { $RtDynamicShadows } else { 'false' }
             $mipBias = switch ($Dlss) {
                 'quality'     { '-0.450000' }
                 'balanced'    { '-0.650000' }
@@ -63,15 +78,15 @@ if (Test-Path -LiteralPath $dataDir) {
             $gfx = @{
                 lodScale               = $lod
                 grassLod               = $grass
-                anisotropicFiltering   = '16'
-                motionBlur             = 'false'
+                anisotropicFiltering   = $anisoVal
+                motionBlur             = $blurVal
                 maxTexUpgradesPerFrame = '12'
                 manualMipBias          = $mipBias
                 ssroSampleCount        = '1'
                 waterReflectionResX    = '384'
                 waterReflectionResY    = '192'
                 smallCullThreshold     = '1.150000'
-                rtDynamicShadows       = 'false'
+                rtDynamicShadows       = $rtShadowVal
             }
             if ($Dlss -ne 'off') {
                 # Disable RAGE built-in FSR sharpening when DLSS 4 Transformer (Preset K) is active
