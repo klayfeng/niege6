@@ -18,6 +18,7 @@ param(
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
     [switch]$NoFrameGen,
     [switch]$NoZeroShadow,
+    [switch]$PortConstants,
     [switch]$KeepWaterLight,
     [switch]$StockGraphics,
     [switch]$NoMonitor,
@@ -51,15 +52,40 @@ if (Test-Path -LiteralPath $dataDir) {
         $xmlText = [IO.File]::ReadAllText($origFile)
         if (-not $StockGraphics) {
             if ($vramGB -ge 14) { $lod = '1.000000'; $grass = '0.850000' } else { $lod = '0.900000'; $grass = '0.750000' }
+            $mipBias = switch ($Dlss) {
+                'quality'     { '-0.450000' }
+                'balanced'    { '-0.650000' }
+                'performance' { '-0.850000' }
+                default       { '0.000000' }
+            }
             $gfx = @{
                 lodScale               = $lod
                 grassLod               = $grass
                 anisotropicFiltering   = '16'
                 motionBlur             = 'false'
                 maxTexUpgradesPerFrame = '12'
+                manualMipBias          = $mipBias
+                ssroSampleCount        = '1'
+                waterReflectionResX    = '384'
+                waterReflectionResY    = '192'
+                smallCullThreshold     = '1.150000'
+                rtDynamicShadows       = 'false'
+            }
+            if ($Dlss -ne 'off') {
+                # Disable RAGE built-in FSR sharpening when DLSS 4 Transformer (Preset K) is active
+                $gfx.sharpenEnabled = 'false'
+                $gfx.fsrSharpen     = '0.000000'
             }
             foreach ($k in $gfx.Keys) {
                 $xmlText = [regex]::Replace($xmlText, "(<$k value=`")[^`"]*(`" />)", "`${1}$($gfx[$k])`${2}")
+            }
+            if ($Res -ne '4k') {
+                # Match UI overlay target to 1440p instead of downscaling from 4K
+                $xmlText = [regex]::Replace(
+                    $xmlText,
+                    '(<uiResolution>\s*<width value=")[^"]*("\s*/>\s*<height value=")[^"]*("\s*/>\s*</uiResolution>)',
+                    '${1}2560${2}1440${3}'
+                )
             }
         }
         [IO.File]::WriteAllText($settingsFile.FullName, $xmlText, (New-Object System.Text.UTF8Encoding($false)))
@@ -108,6 +134,10 @@ if ($KeepWaterLight) {
 
 if ($vramGB -ge 14) { $bufsAhead = '2048'; $levelsMin = '1024'; $texRoomPct = '92'; $adaptiveMips = '0' } else { $bufsAhead = '1536'; $levelsMin = '512'; $texRoomPct = '88'; $adaptiveMips = '1' }
 if ($NoZeroShadow) { $zsOn = '0' } else { $zsOn = '1' }
+# On RTX 4060 Ti (PCIe 4.0 x8), keep the 174 MB constants+skinning heap in 288 GB/s GDDR6 VRAM
+# using lazy compares + narrowed flight tracking instead of streaming GPU reads over PCIe x8.
+# Pass -PortConstants to A/B test VICTORY_PORT_CONSTANTS=1.
+if ($PortConstants -and -not $NoZeroShadow) { $portConstOn = '1'; $wcBarOn = '1' } else { $portConstOn = '0'; $wcBarOn = '0' }
 
 $tuned = @{
     # 1. NVIDIA Placed-Resource Slab allocator (16 MiB heaps instead of per-buffer CreateCommittedResource)
@@ -118,7 +148,9 @@ $tuned = @{
     # 3. 32 GB RAM: keep small-RAM commit budgets active (prevents >32 GB commit paging) and never page physical memory to NVMe
     VICTORY_RESIDENCY_LIMITED    = '1'
     VICTORY_FILE_PHYSICAL        = '0'
-    # 4. Intel i5-12600KF (6P+4E = 16T): unleash 10 thin-list threads & 8 wide refresh threads to cut CPU Preparing
+    # 4. Intel i5-12600KF (6P+4E = 16T): P-core first affinity + E-core pool spread + parallel recording/refresh
+    VICTORY_TITLE_AFFINITY       = 'fast'
+    VICTORY_TITLE_SLOW_SPREAD    = '1'
     VICTORY_THIN_THREADS         = '10'
     VICTORY_LAND_THREADS         = '4'
     VICTORY_WIDE_THREADS         = '8'
@@ -133,6 +165,15 @@ $tuned = @{
     VICTORY_CARD_STEPS_INPLACE   = '1'
     # Disable CARD_AWAKE dummy 500Hz GPU keep-alive dispatches (measured -1.6 fps on RTX 40-series)
     VICTORY_CARD_AWAKE           = '0'
+    # Batch 2 GPU barrier folding & CPU descriptor/table overhead cuts
+    VICTORY_UAV_FOLD             = '1'
+    VICTORY_WAIT_SHARE           = '1'
+    VICTORY_QUIET_WAITS          = '1'
+    VICTORY_LAZY_COMPARE_MB      = '64'
+    VICTORY_LAZY_NARROW          = '1'
+    VICTORY_CARD_ALL             = '1'
+    VICTORY_DUE_INDEX            = '1'
+    VICTORY_TABLE_SAME           = '1'
     VICTORY_ASYNC_PRESENT        = '1'
     VICTORY_PIPELINE_WORKERS     = '6'
     VICTORY_HELPER_PRIORITY      = '1'
@@ -142,14 +183,14 @@ $tuned = @{
     VICTORY_ADAPTIVE_MIPS        = $adaptiveMips
     VICTORY_LEVELS_MIN_KB        = $levelsMin
     VICTORY_TEXTURE_ROOM_PERCENT = $texRoomPct
-    # 6. Phase 2 Zero-Shadow Unified Backing (32 GB RAM)
-    VICTORY_PORT_CONSTANTS       = $zsOn
+    # 6. Local GDDR6 Constants + Zero-Shadow (32 GB RAM)
+    VICTORY_PORT_CONSTANTS       = $portConstOn
     # Keep 64-bit GPU buffers in 288 GB/s local GDDR6 VRAM (PORT_64BIT=1 forces 408-703 MB over PCIe 4.0 x8)
     VICTORY_PORT_64BIT           = '0'
     VICTORY_FAST_MEMORY          = '1'
     VICTORY_XMEM_COMMIT_SECTIONS = $zsOn
     VICTORY_ZERO_SHADOW          = $zsOn
-    VICTORY_WC_BAR               = $zsOn
+    VICTORY_WC_BAR               = $wcBarOn
     VICTORY_WC_BAR_MIN_KB        = '256'
     # 6b. GPU-bound throughput wins (now that Zero-Shadow 185MB cleared CPU bottleneck to ~21 ms):
     #     - VICTORY_SEND_BAR=1: route drawing-queue upload copies over 16GB ReBAR (~5 ms pure GPU saved)
@@ -180,12 +221,17 @@ $tuned = @{
     VICTORY_COMPUTE_WAIT_MS      = '5000'
 }
 
+if ($Dlss -ne 'off') {
+    # DLSS 4 Transformer model (Preset K, verified on RTX 4060 Ti NGX 310.9.16)
+    $tuned.VICTORY_DLSS_PRESET = 'k'
+}
+
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 
-if ($NoZeroShadow) { $zs = 'Off' } else { $zs = 'On (SEC_COMMIT + FileMapping + WC_BAR)' }
+if ($NoZeroShadow) { $zs = 'Off' } elseif ($PortConstants) { $zs = 'On (PortConstants+WC_BAR)' } else { $zs = 'LocalGDDR6+LazyCompare64MB' }
 if ($KeepWaterLight) { $waterMode = 'StockLight' } else { $waterMode = 'CleanWater (no blocky tiles)' }
-if ($StockGraphics) { $gfxMode = 'Stock' } else { $gfxMode = 'CrispDistantLOD+16xAF' }
-Write-Host "[foxhound-rtx4060ti] VRAM=${vramGB}GB | DLSS=$Dlss | FG=$useFg | Guard=${guardMb}MB | ZeroShadow=$zs | Water=$waterMode | Gfx=$gfxMode"
+if ($StockGraphics) { $gfxMode = 'Stock' } else { $gfxMode = 'PresetK+MipBias+CrispLOD+16xAF' }
+Write-Host "[foxhound-rtx4060ti] VRAM=${vramGB}GB | DLSS=$Dlss(K) | FG=$useFg | Guard=${guardMb}MB | Mem=$zs | Water=$waterMode | Gfx=$gfxMode"
 
 $argsHash = @{
     Exe   = $Exe

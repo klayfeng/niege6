@@ -129,8 +129,23 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Full waits left out because nothing that writes ran since the last
+    /// one (`VICTORY_QUIET_WAITS=1`), or because the previous call on the
+    /// same host list was also a full wait (`VICTORY_WAIT_SHARE=1`).
+    WaitsQuiet,
+    WaitsLeftOut,
+    /// Unordered access barriers seen, folded, or dropped while quiet
+    /// (`VICTORY_UAV_FOLD=1`).
+    UavGlobals,
+    UavOnResources,
+    UavFolded,
+    UavQuiet,
+    /// Entries of tables not made afresh walked per frame, and skipped via
+    /// `VICTORY_TABLE_SAME=1`.
+    TableEntries,
+    TableEntriesSame,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 96;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1426,10 +1441,16 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+         such waits each); {:.0} quiet waits, {:.0} shared waits left out; uav barriers {:.0} global + {:.0} named ({:.0} folded, {:.0} quiet); barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
+        c[C::WaitsQuiet as usize],
+        c[C::WaitsLeftOut as usize],
+        c[C::UavGlobals as usize],
+        c[C::UavOnResources as usize],
+        c[C::UavFolded as usize],
+        c[C::UavQuiet as usize],
         barrier_test()
     );
     // What is compared after submissions, largest first, and how much of
