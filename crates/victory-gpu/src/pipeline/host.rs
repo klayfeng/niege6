@@ -162,6 +162,17 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// Whether this graphics pipeline structurally matches a multi-target
+    /// depth-less atlas compositor / ped decoration bake (4+ render targets
+    /// with no depth/stencil testing). Mirrors [`crate::draw::State::is_bake_draw`]'s
+    /// structural fallback so unseen NPC/head/clothing bake permutations keep
+    /// the long screen wait budget and in-order thin-list translation.
+    pub(crate) fn bake_pass(&self) -> bool {
+        self.targets.NumRenderTargets >= 4
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///

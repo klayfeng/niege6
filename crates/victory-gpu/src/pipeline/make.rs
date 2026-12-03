@@ -47,6 +47,9 @@ pub(crate) struct Pending {
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    /// Structurally matches a multi-target depth-less atlas compositor / bake
+    /// ([`GraphicsState::bake_pass`]).
+    bake_pass: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
 }
@@ -122,7 +125,7 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "ebe4e53f031f5249"
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
-        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+        ) || crate::draw::bake_shader(s)
     })
 }
 
@@ -141,13 +144,16 @@ impl Pending {
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_input(&shaders);
+        let bake_pass = graphics.as_ref().is_some_and(|g| g.bake_pass());
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
-            || scene_input;
+            || scene_input
+            || bake_pass;
         let left_out = left_out(&shaders);
         Pending {
             screen,
             scene_input,
+            bake_pass,
             left_out,
             shaders,
             graphics,
@@ -162,6 +168,10 @@ impl Pending {
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    pub(crate) fn is_bake_pass(&self) -> bool {
+        self.bake_pass
     }
 
     fn make(&self) {
@@ -797,5 +807,47 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn bake_geometry_shaders_and_4mrt_depthless_passes_get_screen_priority() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_UNKNOWN};
+
+        let make_shader = |stage: &'static str, hash: &str| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                ambient: None,
+                translated: OnceLock::new(),
+            })
+        };
+
+        // Known geometry/mesh ped bake stages must enter `scene_input` and `screen`
+        // even when a pipeline includes a mesh shader stage.
+        let mesh_bake = Pending::new(vec![make_shader("mesh", "d4111a6e6ea49d91")], None);
+        assert!(mesh_bake.scene_input && mesh_bake.screen);
+        let vs_bake = Pending::new(vec![make_shader("vertex", "089d6271be6650ef")], None);
+        assert!(vs_bake.scene_input && vs_bake.screen);
+
+        // Unseen depth-less 4+ MRT atlas bakes (even with vertex inputs) get `screen` wait priority.
+        let mut bake_g = GraphicsState::default();
+        bake_g.targets.NumRenderTargets = 4;
+        bake_g.depth_format = DXGI_FORMAT_UNKNOWN;
+        bake_g.inputs.push(D3D12_INPUT_ELEMENT_DESC::default());
+        bake_g.names.push(std::ffi::CString::new("POSITION").unwrap());
+        assert!(!bake_g.screen_pass());
+        assert!(bake_g.bake_pass());
+        let struct_bake = Pending::new(Vec::new(), Some(Box::new(bake_g)));
+        assert!(struct_bake.is_bake_pass() && struct_bake.screen && !struct_bake.scene_input);
+
+        // Regular 4+ MRT world G-buffer passes with active depth testing stay on normal priority.
+        let mut world_g = GraphicsState::default();
+        world_g.targets.NumRenderTargets = 4;
+        world_g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!world_g.bake_pass());
+        let world = Pending::new(Vec::new(), Some(Box::new(world_g)));
+        assert!(!world.is_bake_pass() && !world.screen);
     }
 }

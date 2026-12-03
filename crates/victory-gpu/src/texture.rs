@@ -2354,8 +2354,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
-            let speculative = PICKING.get().is_some() && !BAKING.get();
-            if crate::residency::upload_refused()
+            let baking = BAKING.get();
+            let speculative = PICKING.get().is_some() && !baking;
+            if (!baking && crate::residency::upload_refused())
                 || (speculative && !crate::residency::allow_staging_growth(false))
             {
                 crate::residency::note_staging_deferred();

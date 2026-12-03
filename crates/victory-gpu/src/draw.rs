@@ -360,7 +360,7 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
 const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
 
 /// Whether `shader` is a program of the title's decoration bake, by its hash.
-fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
+pub(crate) fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
     let h = shader.hash.as_str();
     BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
 }
@@ -369,9 +369,11 @@ fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
 /// its own ahead of a bake ([`State::early_textures`]): written-down lists
 /// (`crate::list::thin`, `VICTORY_THIN_BAKE`) translate such draws at the
 /// title's call. Known at the bind, before any host pipeline is made: by the
-/// shaders' hashes only (the draw's own check also looks at its targets).
+/// shaders' hashes or the pipeline's depth-less 4+ MRT bake structure.
 pub(crate) fn bake_pipeline(pipeline: This) -> bool {
-    early_budgets().1 > 0 && crate::pipeline::shaders_any(pipeline, bake_shader)
+    early_budgets().1 > 0
+        && (crate::pipeline::shaders_any(pipeline, bake_shader)
+            || crate::pipeline::is_bake_graphics(pipeline))
 }
 
 /// Since the start: early runs of the texture pass, and those of them
@@ -2891,11 +2893,23 @@ impl State {
             }
             let shown = host.texture_slot_made_from(index, handle);
             let had_copy = crate::resource::made_copy(resource).is_some();
-            let Some(texture) = crate::resource::host_resource(resource) else {
-                // The host refused it (its creation failed).
-                n[8] += 1;
-                bake_source_failed(index, &view, "the host has no copy of it (refused)");
-                continue;
+            let texture = match crate::resource::host_resource(resource) {
+                Some(texture) => texture,
+                None => {
+                    // Under local VRAM pressure, fall back to system-memory L0
+                    // so a one-shot ped/clothing bake source is never dropped to
+                    // the 1x1 gray `neutral()` stand-in.
+                    let _in_pc = crate::resource::InPc::new();
+                    match crate::resource::host_resource(resource) {
+                        Some(texture) => texture,
+                        None => {
+                            // The host refused it (its creation failed).
+                            n[8] += 1;
+                            bake_source_failed(index, &view, "the host has no copy of it (refused)");
+                            continue;
+                        }
+                    }
+                }
             };
             // A view placed in the memory of a texture the host writes, in
             // another format (`crate::resource::alias_of`): `readable`
@@ -3050,7 +3064,9 @@ impl State {
                 // Whatever the pass got to: the slots this very draw picks
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
+                let mut bake_failed = false;
                 if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
+                    bake_failed = n[8] > 0;
                     note_bake_sources(frame, n);
                 }
                 crate::texture::BAKING.set(false);
@@ -3067,7 +3083,7 @@ impl State {
                 host.texture_views_remade();
                 host.texture_slots_flip();
                 drop(sync.keep);
-                if run_pass && served && exact {
+                if run_pass && served && exact && !bake_failed {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);

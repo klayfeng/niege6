@@ -90,6 +90,34 @@ fn bakes(pipeline: This) -> bool {
     in_order() > 0 && !pipeline.is_null() && bakes(pipeline)
 }
 
+/// Whether an `OMSetRenderTargets` binding structurally matches a depth-less
+/// 4+ MRT square (>=512) atlas bake.
+fn targets_match_bake(target_count: usize, depth: u64, first_dims: Option<(u64, u32)>) -> bool {
+    depth == 0
+        && target_count >= 4
+        && first_dims.is_some_and(|(w, h)| w >= 512 && w == u64::from(h))
+}
+
+/// Whether `OMSetRenderTargets` binds a depth-less 4+ MRT square (>=512)
+/// atlas matching [`crate::draw::State::is_bake_draw`]'s structural fallback.
+fn bakes_targets(target_count: usize, first_handle: u64, depth: u64) -> bool {
+    #[cfg(not(test))]
+    {
+        if in_order() == 0 || depth != 0 || target_count < 4 || first_handle == 0 {
+            return false;
+        }
+        let dims = crate::descriptor::rtv_record(first_handle)
+            .and_then(|r| crate::resource::texture_kind(r.resource))
+            .map(|(w, h, _)| (w, h));
+        targets_match_bake(target_count, depth, dims)
+    }
+    #[cfg(test)]
+    {
+        let _ = (target_count, first_handle, depth);
+        false
+    }
+}
+
 /// Whether it is asked for.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -104,6 +132,10 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// Current pipeline is a known or structural bake pipeline.
+    pipeline_bakes: bool,
+    /// Current render targets match a depth-less 4+ MRT square (>=512) bake atlas.
+    targets_bake: bool,
     /// Calls are translated here, at the call ([`in_order`]).
     here: bool,
 }
@@ -140,8 +172,10 @@ impl Front {
         self.recording = Some(recording);
         self.closed = false;
         self.submitted = false;
+        self.pipeline_bakes = bakes(pipeline);
+        self.targets_bake = false;
         self.here = false;
-        self.bound(bakes(pipeline));
+        self.bound(self.pipeline_bakes);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -683,7 +717,9 @@ const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     // Before it is written down: the bind is the first call translated at
     // the call, or the first written down again ([`in_order`]).
-    front(this).bound(bakes(pipeline));
+    let f = front(this);
+    f.pipeline_bakes = bakes(pipeline);
+    f.bound(f.pipeline_bakes || f.targets_bake);
     put_pipeline(this, pipeline);
 }
 extern "system" fn list_close(this: This) -> HRESULT {
@@ -802,16 +838,25 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
     let mut records = [0u64; RECORD * 9];
     let mut present = 0u64;
+    let mut first_handle = 0u64;
     for i in 0..count {
         // SAFETY: the title passes `count` handles, or the first of a range
         // of views of 128 bytes.
         let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
-        present |= u64::from(handle != 0) << i;
+        if handle != 0 {
+            if first_handle == 0 {
+                first_handle = handle;
+            }
+            present |= 1u64 << i;
+        }
         records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
     }
     records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
     let records = &records[..(count + 1) * RECORD];
-    front(this).put_with(
+    let f = front(this);
+    f.targets_bake = bakes_targets(present.count_ones() as usize, first_handle, depth);
+    f.bound(f.pipeline_bakes || f.targets_bake);
+    f.put_with(
         TARGETS,
         &[count as u64, present, u64::from(depth != 0)],
         &[bytes_of(records.as_ptr(), records.len())],
@@ -1353,5 +1398,16 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn bake_target_detection_matches_depthless_square_4mrt_atlases() {
+        assert!(targets_match_bake(4, 0, Some((2048, 2048))));
+        assert!(targets_match_bake(5, 0, Some((512, 512))));
+        assert!(!targets_match_bake(3, 0, Some((2048, 2048))));
+        assert!(!targets_match_bake(4, 0x1000, Some((2048, 2048))));
+        assert!(!targets_match_bake(4, 0, Some((2560, 1440))));
+        assert!(!targets_match_bake(4, 0, Some((256, 256))));
+        assert!(!targets_match_bake(4, 0, None));
     }
 }

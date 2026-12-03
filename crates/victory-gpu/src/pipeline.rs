@@ -486,6 +486,14 @@ pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
     !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
 }
 
+/// Whether the title pipeline `this` structurally matches a depth-less
+/// multi-target decoration/ped bake ([`host::GraphicsState::bake_pass`]).
+/// Known at bind time before any host pipeline is made.
+#[cfg(windows)]
+pub(crate) fn is_bake_graphics(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.is_bake_pass()
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
