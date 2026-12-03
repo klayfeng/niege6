@@ -109,7 +109,6 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
-    gpu: u64,
     size: u64,
 }
 
@@ -131,7 +130,7 @@ fn kept() -> u64 {
 /// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
 /// card-1), so it is a loss while the card waits for that thread: off by
 /// default.
-fn on_card() -> bool {
+pub(super) fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
@@ -163,12 +162,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
-    // SAFETY: a live upload/card buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     Some(Memory {
         buffer,
         data: data as usize,
-        gpu,
         size,
     })
 }
@@ -198,6 +194,7 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    used: u64,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -432,13 +429,19 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { memory, copies, used: at })
 }
 
 impl Own {
+    /// The private upload buffer and the prefix populated for this submission.
+    pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
+        (&self.memory.buffer, self.used)
+    }
+
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders.
+    /// left readable by compute shaders. When `from` is `Some`, reads from
+    /// that VRAM bounce buffer instead of the upload memory.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -448,15 +451,17 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
+        from: Option<&ID3D12Resource>,
     ) {
+        let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
+            for &(a, src_off, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, src_off, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -483,7 +488,7 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.gpu);
+                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;

@@ -18,13 +18,15 @@ param(
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
     [switch]$NoFrameGen,
     [switch]$NoZeroShadow,
+    [switch]$NoUploadQueue,
+    [switch]$NoNarrowBarriers,
     [switch]$PortConstants,
     [switch]$KeepWaterLight,
     [switch]$StockGraphics,
     [switch]$NoMonitor,
     [switch]$SkipPreflight,
     [switch]$SeriesS,
-    [ValidateRange(0, 1000)][int]$Fps = 0,
+    [ValidateRange(0, 1000)][int]$Fps = 60,
     [switch]$PrepareOnly,
     [switch]$NoPrepare,
     [hashtable]$More = @{}
@@ -75,6 +77,11 @@ if (Test-Path -LiteralPath $dataDir) {
                 # Disable RAGE built-in FSR sharpening when DLSS 4 Transformer (Preset K) is active
                 $gfx.sharpenEnabled = 'false'
                 $gfx.fsrSharpen     = '0.000000'
+            }
+            if ($Fps -gt 0) {
+                # Match RAGE XML frame targets to the unlocked native cap (paired with VICTORY_FRAME_INTERVAL_MS)
+                $gfx.desiredFPS     = [string]$Fps
+                $gfx.frameRateLimit = [string]$Fps
             }
             foreach ($k in $gfx.Keys) {
                 $xmlText = [regex]::Replace($xmlText, "(<$k value=`")[^`"]*(`" />)", "`${1}$($gfx[$k])`${2}")
@@ -138,6 +145,8 @@ if ($NoZeroShadow) { $zsOn = '0' } else { $zsOn = '1' }
 # using lazy compares + narrowed flight tracking instead of streaming GPU reads over PCIe x8.
 # Pass -PortConstants to A/B test VICTORY_PORT_CONSTANTS=1.
 if ($PortConstants -and -not $NoZeroShadow) { $portConstOn = '1'; $wcBarOn = '1' } else { $portConstOn = '0'; $wcBarOn = '0' }
+if ($NoUploadQueue -or $portConstOn -eq '1') { $upqVal = '0' } else { $upqVal = '2' }
+if ($NoNarrowBarriers) { $narrowVal = '0' } else { $narrowVal = '1' }
 
 $tuned = @{
     # 1. NVIDIA Placed-Resource Slab allocator (16 MiB heaps instead of per-buffer CreateCommittedResource)
@@ -169,6 +178,9 @@ $tuned = @{
     VICTORY_UAV_FOLD             = '1'
     VICTORY_WAIT_SHARE           = '1'
     VICTORY_QUIET_WAITS          = '1'
+    # Batch 3: async COPY-queue buffer uploads (>=2 MiB gate) + fine-grained narrow Enhanced Barriers
+    VICTORY_UPLOAD_QUEUE         = $upqVal
+    VICTORY_NARROW_BARRIERS      = $narrowVal
     VICTORY_LAZY_COMPARE_MB      = '64'
     VICTORY_LAZY_HOT             = '16'
     VICTORY_LAZY_SWEEP           = '32'
@@ -214,6 +226,9 @@ $tuned = @{
     VICTORY_AMBIENT_AIR          = '0.5'
     VICTORY_AMBIENT_SPECULAR     = '1'
     VICTORY_EARLY_DEPTH          = '1'
+    # Batch 3 shader fast paths: skip unbuilt BVH node reads (with occluded shadow stand-in) & scrub NaN/Inf
+    VICTORY_BVH_MISS             = '1'
+    VICTORY_NAN_SCRUB            = '1'
     # 8. M3-M5 upgrades: 500 Hz low-latency input, 458k NVIDIA dynamic slots, generalized safe Wave32 widening
     VICTORY_INPUT_POLL_MS        = '2'
     VICTORY_DYNAMIC_SLOTS        = '458752'
@@ -228,13 +243,18 @@ if ($Dlss -ne 'off') {
     # DLSS 4 Transformer model (Preset K, verified on RTX 4060 Ti NGX 310.9.16)
     $tuned.VICTORY_DLSS_PRESET = 'k'
 }
+if ($Fps -gt 0) {
+    # Patch both the GPU pacing clock and the title's own 30 fps internal limiter (victory_loader::frame_rate)
+    $tuned.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000.0 / $Fps, 3)).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+}
 
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 
 if ($NoZeroShadow) { $zs = 'Off' } elseif ($PortConstants) { $zs = 'On (PortConstants+WC_BAR)' } else { $zs = 'LocalGDDR6+LazyCompare64MB' }
 if ($KeepWaterLight) { $waterMode = 'StockLight' } else { $waterMode = 'CleanWater (no blocky tiles)' }
 if ($StockGraphics) { $gfxMode = 'Stock' } else { $gfxMode = 'PresetK+MipBias+CrispLOD+16xAF' }
-Write-Host "[foxhound-rtx4060ti] VRAM=${vramGB}GB | DLSS=$Dlss(K) | FG=$useFg | Guard=${guardMb}MB | Mem=$zs | Water=$waterMode | Gfx=$gfxMode"
+if ($Fps -gt 0) { $fpsLabel = "${Fps}fps" } else { $fpsLabel = 'Stock30' }
+Write-Host "[foxhound-rtx4060ti] VRAM=${vramGB}GB | DLSS=$Dlss(K) | FG=$useFg | Cap=$fpsLabel | UpQ=${upqVal}MiB | Narrow=$narrowVal | Mem=$zs | Water=$waterMode | Gfx=$gfxMode"
 
 $argsHash = @{
     Exe   = $Exe

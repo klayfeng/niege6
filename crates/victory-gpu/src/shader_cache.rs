@@ -104,6 +104,28 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // Key ray-tracing miss fast path (combined with VICTORY_BVH_BUILDER so
+        // enabling the builder never serves miss-all cached shaders) and
+        // shadow-ray occlusion override.
+        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(if victory_shader::emit::bvh_miss() {
+                tracing::info!(
+                    "VICTORY_BVH_MISS=1: ray-tracing node tests exit without touching unbuilt BVH memory"
+                );
+                b"VICTORY_BVH_MISS=1\0".as_slice()
+            } else {
+                b"VICTORY_BVH_MISS=builder\0".as_slice()
+            });
+        }
+        if victory_shader::emit::shadow_rays_lit() {
+            bytes.extend_from_slice(b"VICTORY_SHADOW_RAYS_LIT=1\0");
+        }
+        if victory_shader::emit::nan_scrub() {
+            tracing::info!(
+                "VICTORY_NAN_SCRUB=1: scrubbing NaN/Inf on pixel colour outputs and float image stores"
+            );
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

@@ -518,7 +518,28 @@ pub struct UserData {
 /// with that on for every program, 8,551 pixel programs of the title that
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
+/// `VICTORY_BVH_MISS=1` (unless `VICTORY_BVH_BUILDER=1`): ray-tracing node
+/// tests return immediately without reading unbuilt BVH memory. Part of the
+/// translation: the shader cache keys on it.
+pub fn bvh_miss() -> bool {
+    lower::intersect::bvh_miss()
+}
+
+/// `VICTORY_SHADOW_RAYS_LIT=1`: shadow rays miss instead of returning the
+/// stand-in occluder while `bvh_miss()` is active. Part of the translation.
+pub fn shadow_rays_lit() -> bool {
+    lower::intersect::shadow_rays_lit()
+}
+
+/// `VICTORY_NAN_SCRUB=1`: pixel shader colour outputs and float image stores
+/// scrub NaN and Inf to 0.0. Part of the translation: the shader cache keys
+/// on it.
+pub fn nan_scrub() -> bool {
+    lower::nan_scrub()
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::intersect::note_program(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
