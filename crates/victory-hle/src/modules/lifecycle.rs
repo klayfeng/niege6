@@ -382,13 +382,17 @@ fn raw_mouse(lparam: LPARAM) {
 
 /// While the title is in front and the mouse turns the camera: the cursor
 /// is kept inside the window's picture (else it leaves the window and a
-/// click lands on another program); let go when it is not.
+/// click lands on another program); let go when it is not or when the user
+/// toggled free-cursor mode (`Right Alt` / `F10`).
 fn keep_cursor(hwnd: HWND, active: bool) {
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::Foundation::POINT;
     // SAFETY: plain calls on our window; out structures of their sizes.
     unsafe {
-        if !active || !crate::modules::gameinput::controls().mouse {
+        if !active
+            || !crate::modules::gameinput::controls().mouse
+            || crate::modules::gameinput::cursor_free()
+        {
             wm::ClipCursor(std::ptr::null());
             return;
         }
@@ -402,17 +406,51 @@ fn keep_cursor(hwnd: HWND, active: bool) {
     }
 }
 
+/// Checks if the keydown is the configured cursor-release hotkey (default
+/// `Right Alt` = 0xA5 or `F10` = 0x79 fallback) and toggles cursor clipping.
+fn handle_cursor_toggle(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> bool {
+    // Ignore auto-repeat while held.
+    if lparam & (1 << 30) != 0 {
+        return false;
+    }
+    let toggle_vk = crate::modules::gameinput::controls().cursor_toggle_vk();
+    if toggle_vk == 0 {
+        return false;
+    }
+    let extended = (lparam & (1 << 24)) != 0;
+    let vk = match wparam as u8 {
+        0x12 if extended => 0xA5,  // VK_RMENU (Right Alt)
+        0x12 => 0xA4,              // VK_LMENU (Left Alt)
+        0x11 if extended => 0xA3,  // VK_RCONTROL
+        0x11 => 0xA2,              // VK_LCONTROL
+        other => other,
+    };
+    if vk != toggle_vk && vk != 0x79 {
+        return false;
+    }
+    let free = crate::modules::gameinput::toggle_cursor_free();
+    keep_cursor(hwnd, true);
+    tracing::info!(cursor_free = free, "mouse cursor lock toggled");
+    true
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN) && tell_launcher(wparam, lparam) {
+    if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN)
+        && (tell_launcher(wparam, lparam) || handle_cursor_toggle(hwnd, wparam, lparam))
+    {
         return 0;
     }
     match message {
         wm::WM_INPUT => raw_mouse(lparam),
+        wm::WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16) as i16;
+            crate::modules::gameinput::mouse_wheeled(i32::from(delta));
+        }
         // (The low word: WA_INACTIVE is 0.)
         wm::WM_ACTIVATE => {
             let active = wparam & 0xFFFF != 0;
@@ -428,7 +466,11 @@ extern "system" fn window_proc(
             keep_cursor(hwnd, front);
         }
         // No cursor over the picture while the mouse turns the camera.
-        wm::WM_SETCURSOR if lparam & 0xFFFF == wm::HTCLIENT as isize && crate::modules::gameinput::controls().mouse => {
+        wm::WM_SETCURSOR
+            if lparam & 0xFFFF == wm::HTCLIENT as isize
+                && crate::modules::gameinput::controls().mouse
+                && !crate::modules::gameinput::cursor_free() =>
+        {
             // SAFETY: a plain call.
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return 1;

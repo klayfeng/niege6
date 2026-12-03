@@ -412,6 +412,49 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// `st.host_wide` loop branches promoted to full console-wave unified exits
+    /// because their loop body performs cross-half-wave LDS/reduction exchange
+    /// ([`water_wave32_fix`]).
+    promoted_loops: HashSet<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`compact_page_dir`] for the tests of one thread.
+    pub(in crate::emit) static TEST_COMPACT_PAGE_DIR: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// [`water_wave32_fix`] for the tests of one thread.
+    pub(in crate::emit) static TEST_WATER_WAVE32_FIX: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_COMPACT_PAGE_DIR=1` (off by default): compress each 64 KiB page
+/// directory entry in `SLOT_MEMORY` from 8 bytes `(copy | RO, offset)` to a
+/// single 4-byte dword (low 12 bits copy index, bit 12 RO, high 19 bits
+/// 64 KiB page-block offset), halving the directory buffer from 16 MiB to 8 MiB.
+/// Part of the translation: [`super::translation_fingerprint`] keys on it.
+pub(super) fn compact_page_dir() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COMPACT_PAGE_DIR.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPACT_PAGE_DIR").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_WATER_WAVE32_FIX` (on unless `0`): when a wave64 compute loop
+/// marked `host_wide` (`VICTORY_LOOPS_WAVE`) contains cross-half-wave LDS,
+/// reduction, `exchange_halves`, or writer-election operations, promote its
+/// loop exit/latch branches to full console-wave unified exits so one 32-lane
+/// host half cannot leave the loop while the other half is still exchanging.
+/// Part of the translation: [`super::translation_fingerprint`] keys on it.
+pub(super) fn water_wave32_fix() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WATER_WAVE32_FIX.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATER_WAVE32_FIX").is_none_or(|v| v != "0"))
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -464,9 +507,19 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// a console wave takes together ([`Structured::wide`]) count as per-lane branches too, as
 /// two console waves of one group may take them different ways.
 fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
+    all_lane_blocks_with_promoted(st, group, &HashSet::new())
+}
+
+/// [`all_lane_blocks_of`] treating `promoted` branches (subset of `st.host_wide` promoted to
+/// full console-wave unified exits) as console-wave-wide rather than half-wave-separating.
+fn all_lane_blocks_with_promoted(
+    st: &Structured,
+    group: bool,
+    promoted: &HashSet<usize>,
+) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in lane_regions_of(st, group)? {
+    for (_, region) in lane_regions_with_promoted(st, group, promoted)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -486,6 +539,14 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 /// loop (the code leads back to it) is in its own region: a lane that left the loop does not
 /// run it again. (Not yet for the other programs: their translations stay as they were.)
 fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+    lane_regions_with_promoted(st, group, &HashSet::new())
+}
+
+fn lane_regions_with_promoted(
+    st: &Structured,
+    group: bool,
+    promoted: &HashSet<usize>,
+) -> Option<Vec<(usize, Vec<bool>)>> {
     let loops = PAIR_MEETINGS.get();
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -527,8 +588,10 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
     let mut regions = Vec::new();
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
-        // (a branch each host wave takes for itself separates the halves of a console wave)
-        if st.wide.contains(&d) && !st.host_wide.contains(&d) && !group
+        // (a branch each host wave takes for itself separates the halves of a console wave,
+        // unless promoted to a full console-wave unified exit by `water_wave32_fix`)
+        let host_only = st.host_wide.contains(&d) && !promoted.contains(&d);
+        if st.wide.contains(&d) && !host_only && !group
             || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
         {
             continue; // a wave-wide or uniform branch: all lanes go the same way
@@ -606,6 +669,210 @@ pub(super) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
         }
     }
     out
+}
+
+/// Whether the blocks in `body` perform cross-half-wave communication on a
+/// 32-lane host (LDS accesses outside intra-32 swizzles, cross-half wave
+/// reductions / `exchange_halves`, writer-election masks read as data, or
+/// inner console-wave-wide branches), so a half-wave early exit would desync
+/// the two 32-lane host halves of a 64-lane console wave.
+fn loop_has_cross_half_exchange(p: &Program, st: &Structured, body: &[bool]) -> bool {
+    for (b, &in_loop) in body.iter().enumerate() {
+        if !in_loop {
+            continue;
+        }
+        if st.wide.contains(&b) && !st.host_wide.contains(&b) {
+            return true;
+        }
+        let Some(blk) = p.blocks.get(b) else {
+            continue;
+        };
+        if blk.phis.iter().any(|phi| st.scc_some.contains_key(&phi.value)) {
+            return true;
+        }
+        for inst in &blk.insts {
+            let name = inst.name();
+            if matches!(inst.fields, Fields::Ds { .. }) && !name.starts_with("ds_swizzle") {
+                return true;
+            }
+            if name == "s_barrier"
+                || matches!(
+                    name,
+                    "v_readlane_b32"
+                        | "v_writelane_b32"
+                        | "v_permlane64_b32"
+                        | "s_or_saveexec_b64"
+                        | "s_nand_saveexec_b64"
+                )
+                || name.starts_with("v_mbcnt")
+                || reads_mask_as_data(st, inst)
+                || inst.writes.iter().any(|&(_, v)| st.scc_some.contains_key(&v))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Subset of `st.host_wide` loop branches whose loop body performs
+/// cross-half-wave LDS / reduction / writer-election exchange and must be
+/// promoted to full console-wave unified exits ([`water_wave32_fix`]).
+pub(super) fn promoted_host_wide_loops(p: &Program, st: &Structured) -> HashSet<usize> {
+    if !water_wave32_fix() || st.host_wide.is_empty() {
+        return HashSet::new();
+    }
+    let n = p.blocks.len();
+    let mut rpo = vec![usize::MAX; n];
+    for (i, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
+        rpo[b] = i;
+    }
+    let succ = |b: usize| -> Vec<usize> {
+        match p.blocks[b].exit {
+            Exit::Jump(t) => vec![t],
+            Exit::Branch { taken, not_taken } => vec![taken, not_taken],
+            _ => Vec::new(),
+        }
+    };
+    let mut promoted = HashSet::new();
+    for latch in (0..n).filter(|&b| rpo[b] != usize::MAX) {
+        for head in succ(latch).into_iter().filter(|&h| rpo[h] <= rpo[latch]) {
+            let mut body = vec![false; n];
+            body[head] = true;
+            let mut stack = vec![latch];
+            while let Some(b) = stack.pop() {
+                if body[b] {
+                    continue;
+                }
+                body[b] = true;
+                stack.extend(p.blocks[b].preds.iter().copied().filter(|&q| rpo[q] != usize::MAX));
+            }
+            // Do not promote loops whose back-edge is a plain jump (`abort_block` risk).
+            let has_abort_jump = (0..n).any(|b| {
+                body[b] && matches!(st.exits.get(b), Some(&LaneExit::Jump(t)) if t == head && rpo[t] <= rpo[b])
+            });
+            if has_abort_jump {
+                continue;
+            }
+            if loop_has_cross_half_exchange(p, st, &body) {
+                for b in (0..n).filter(|&b| body[b] && st.host_wide.contains(&b)) {
+                    promoted.insert(b);
+                }
+            }
+        }
+    }
+    promoted
+}
+
+/// Static safety gate for `widen()` before inserting unconditional `group_sync()`
+/// barriers in a single-console-wave (64-thread) group: returns `true` if
+/// `candidate_wide` would introduce a potential GPU TDR deadlock because:
+/// 1. A loop has an unconditional back-edge (`LaneExit::Jump` -> `LOOP_LIMIT`
+///    `abort_block` early `Ret`) coupled with divergent entry/exit or early-end,
+///    so one host wave can return via `abort_block` while the other blocks on
+///    `group_sync()`; or
+/// 2. A widened branch in `candidate_wide` sits inside a loop whose own latch or
+///    exit branch remains divergent (per-lane / host-wave-only).
+pub(super) fn unsafe_group_sync_for_wide(
+    p: &Program,
+    st: &Structured,
+    candidate_wide: &HashSet<usize>,
+) -> bool {
+    if candidate_wide.is_empty() {
+        return false;
+    }
+    let n = p.blocks.len().min(st.exits.len());
+    let mut rpo = vec![usize::MAX; n];
+    for (i, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
+        if b < n {
+            rpo[b] = i;
+        }
+    }
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) if t < n => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => {
+                let mut v = Vec::new();
+                if taken < n {
+                    v.push(taken);
+                }
+                if not_taken < n {
+                    v.push(not_taken);
+                }
+                v
+            }
+            _ => Vec::new(),
+        }
+    };
+    // Blocks guaranteed to be reached by all lanes if `candidate_wide` branches are widened.
+    let all_with_candidate = {
+        let mut all = vec![true; n];
+        if let Some(regions) = lane_regions_of(st, false) {
+            for (d, region) in regions {
+                if candidate_wide.contains(&d) {
+                    continue;
+                }
+                for b in (0..n).filter(|&b| region.get(b).copied().unwrap_or(false)) {
+                    all[b] = false;
+                }
+            }
+        }
+        all
+    };
+    let is_uniform = |when: Bool| st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)));
+    for latch in (0..n).filter(|&b| rpo[b] != usize::MAX) {
+        for head in succ(latch).into_iter().filter(|&h| rpo[h] <= rpo[latch]) {
+            let mut body = vec![false; n];
+            body[head] = true;
+            let mut stack = vec![latch];
+            while let Some(b) = stack.pop() {
+                if body[b] {
+                    continue;
+                }
+                body[b] = true;
+                stack.extend(
+                    p.blocks[b]
+                        .preds
+                        .iter()
+                        .copied()
+                        .filter(|&q| q < n && rpo[q] != usize::MAX),
+                );
+            }
+            let has_abort_back_edge = (0..n).any(|b| {
+                body[b] && matches!(st.exits[b], LaneExit::Jump(t) if t == head && rpo[t] <= rpo[b])
+            });
+            let loop_exits_divergent = (0..n).any(|b| {
+                body[b]
+                    && matches!(
+                        st.exits[b],
+                        LaneExit::Branch { when, taken, not_taken }
+                            if (taken >= n || !body[taken] || not_taken >= n || !body[not_taken])
+                                && !candidate_wide.contains(&b)
+                                && !is_uniform(when)
+                    )
+            });
+            let loop_has_early_end = (0..n).any(|b| body[b] && matches!(st.exits[b], LaneExit::End));
+            let loop_divergent_entry = !all_with_candidate[head];
+            // Gate 1: `LOOP_LIMIT` / `abort_block` (`Term::Ret`) divergence hazard.
+            if has_abort_back_edge && (loop_exits_divergent || loop_divergent_entry || loop_has_early_end) {
+                return true;
+            }
+            // Gate 2: widened branch with `group_sync()` inside an un-widened divergent loop.
+            let wide_inside_loop = candidate_wide.iter().any(|&w| w < n && body[w]);
+            if wide_inside_loop {
+                let latch_divergent = matches!(
+                    st.exits[latch],
+                    LaneExit::Branch { when, .. }
+                        if (!candidate_wide.contains(&latch) || st.host_wide.contains(&latch))
+                            && !is_uniform(when)
+                );
+                if latch_divergent || loop_exits_divergent || loop_has_early_end {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether accesses outside a program's own shared memory are done as the console does them
@@ -1767,6 +2034,7 @@ impl<'a> Lower<'a> {
                 LdsOrder { looped, ..LdsOrder::default() }
             }
         };
+        let mut promoted_loops = HashSet::new();
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1798,6 +2066,9 @@ impl<'a> Lower<'a> {
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+                if !LOCAL_WAVES.get() && (group == 64 || (PAIR_MEETINGS.get() && group > 64 && group % 64 == 0)) {
+                    promoted_loops = promoted_host_wide_loops(p, x.st);
+                }
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -1823,7 +2094,7 @@ impl<'a> Lower<'a> {
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                             && !lds_order.unordered.contains(&(b, k))
                     };
-                    if let Some(all) = all_lane_blocks(x.st) {
+                    if let Some(all) = all_lane_blocks_with_promoted(x.st, false, &promoted_loops) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
                             blk.insts.iter().enumerate().all(|(k, inst)| {
                                 !lds(b, k, inst) || all.get(b).copied().unwrap_or(false)
@@ -1934,7 +2205,7 @@ impl<'a> Lower<'a> {
                 .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
             // (with console waves meeting on their own, a branch one takes wave-wide may be
             // taken another way by the others)
-            let all = all_lane_blocks_of(x.st, pairs.is_some());
+            let all = all_lane_blocks_with_promoted(x.st, pairs.is_some(), &promoted_loops);
             (0..p.blocks.len())
                 .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
                 .filter(|&b| {
@@ -2116,6 +2387,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            promoted_loops,
         }
     }
 
@@ -3494,7 +3766,10 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        use super::shader::{
+            COMPACT_PAGE_COPY_MASK, COMPACT_PAGE_OFFSET_SHIFT, COMPACT_PAGE_READ_ONLY, MEMORY_FAULTS,
+            MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE,
+        };
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -3510,22 +3785,48 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         self.s.m.tag(page, Tag::Clamp);
-        let k3 = k(self, 3);
-        let at = self.s.m.bin(c, Bin::Shl, page, k3);
+        let compact = compact_page_dir();
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
-        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 4));
-        let entry = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            res,
-            139,
-            &[directory, at, iu, both, align],
-        );
-        let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
-        let (number, start) = (self.as_int(copy), self.as_int(start));
-        let mask = k(self, !MEMORY_READ_ONLY);
-        let copy = self.s.m.bin(c, Bin::And, number, mask);
+        let (iu, align) = (self.s.m.undef(i32t), k(self, 4));
+        let (number, copy, start) = if compact {
+            // Compact 4-byte directory: single dword load; low 12 bits = copy,
+            // bit 12 = read-only, high 19 bits = 64 KiB page-block offset.
+            let k2 = k(self, 2);
+            let at = self.s.m.bin(c, Bin::Shl, page, k2);
+            let one = self.s.m.i8(1);
+            let entry = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[directory, at, iu, one, align],
+            );
+            let packed = self.as_int(self.s.m.extract(c, entry, 0));
+            let copy_mask = k(self, COMPACT_PAGE_COPY_MASK);
+            let copy = self.s.m.bin(c, Bin::And, packed, copy_mask);
+            let k_shift = k(self, COMPACT_PAGE_OFFSET_SHIFT);
+            let page_block = self.s.m.bin(c, Bin::LShr, packed, k_shift);
+            let start = self.s.m.bin(c, Bin::Shl, page_block, k16);
+            (packed, copy, start)
+        } else {
+            let k3 = k(self, 3);
+            let at = self.s.m.bin(c, Bin::Shl, page, k3);
+            let both = self.s.m.i8(3);
+            let entry = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[directory, at, iu, both, align],
+            );
+            let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
+            let (number, start) = (self.as_int(copy), self.as_int(start));
+            let mask = k(self, !MEMORY_READ_ONLY);
+            let copy = self.s.m.bin(c, Bin::And, number, mask);
+            (number, copy, start)
+        };
         // A page without a copy: its number, at a place by the number. In a
         // branch: the notes lie in the PC's memory, and a store there with
         // every node of every ray would be most of what a trace does.
@@ -3564,7 +3865,13 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
         let copy = if store {
-            let closed = self.s.m.cmp(c, pred::SLT, number, zero);
+            let closed = if compact {
+                let ro_mask = k(self, COMPACT_PAGE_READ_ONLY);
+                let ro = self.s.m.bin(c, Bin::And, number, ro_mask);
+                self.s.m.cmp(c, pred::NE, ro, zero)
+            } else {
+                self.s.m.cmp(c, pred::SLT, number, zero)
+            };
             self.s.m.select(c, closed, zero, copy)
         } else {
             copy
@@ -4889,12 +5196,11 @@ impl<'a> Lower<'a> {
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
-        if self.x.st.host_wide.contains(&b) {
+        if self.x.st.host_wide.contains(&b) && !self.promoted_loops.contains(&b) {
             // A loop's branch each host wave takes for itself: the host wave's own answer.
-            // Its lanes then leave the loop together and are one wave behind it. A host wave
-            // whose lanes are all done goes on while the other half of its console wave
-            // still loops: the console would run the loop's code with those lanes off, which
-            // changes nothing of theirs.
+            // Its lanes then leave the loop together and are one wave behind it. Safe only
+            // when the loop body has no cross-half-wave LDS/reduction exchange (otherwise
+            // `promoted_loops` lifts it to the full console-wave `exchange_halves` exit below).
             let c = self.cur;
             let mine = self.boolean(when, c)?;
             let i1t = self.s.t.i1;

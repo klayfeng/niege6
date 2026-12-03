@@ -40,6 +40,9 @@ thread_local! {
     /// The tests' way to translate as with `VICTORY_BVH_MISS=1` ([`bvh_miss`]).
     pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The tests' way to override `VICTORY_BVH_FAST_MATH` ([`bvh_fast_math`]).
+    pub(in crate::emit) static TEST_FAST_MATH: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -91,6 +94,19 @@ pub(in crate::emit) fn bvh_miss() -> bool {
         std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
             && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
     })
+}
+
+/// `VICTORY_BVH_FAST_MATH=1` (off by default): fuse slab box-intersection and
+/// triangle-intersection multiply-add/sub chains into DXIL `FMad`
+/// (`dx.op.tertiary.f32` opcode 46) to reduce ALU latency during BVH traversal.
+/// Part of the translation: [`crate::emit::translation_fingerprint`] keys on it.
+pub(in crate::emit) fn bvh_fast_math() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_MATH.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FAST_MATH").is_some_and(|v| v == "1"))
 }
 
 /// Where the instruction's node is.
@@ -500,6 +516,14 @@ impl<'a> Lower<'a> {
             self.binary(36, x, most)
         });
         let c = join;
+        let fast = bvh_fast_math();
+        let neg_origin_inv = fast.then(|| {
+            let fneg0 = self.s.m.f32(0x8000_0000);
+            std::array::from_fn::<V, 3, _>(|a| {
+                let neg_o = self.s.m.bin(c, Bin::Sub, fneg0, ray.origin[a]);
+                self.s.m.bin(c, Bin::Mul, neg_o, inverse[a])
+            })
+        });
         let (none, infinity, fzero) = (
             self.s.m.i32(bvh::NONE),
             self.s.m.f32(f32::INFINITY.to_bits()),
@@ -511,10 +535,18 @@ impl<'a> Lower<'a> {
             let bx = &coords[6 * n..6 * n + 6];
             let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
             for a in 0..3 {
-                let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
-                let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
-                let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
-                let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+                let (low, high) = if let Some(noi) = neg_origin_inv {
+                    (
+                        self.fmad(bx[a], inverse[a], noi[a]),
+                        self.fmad(bx[3 + a], inverse[a], noi[a]),
+                    )
+                } else {
+                    let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
+                    let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
+                    let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
+                    let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+                    (low, high)
+                };
                 near[a] = self.binary(36, low, high);
                 far[a] = self.binary(35, low, high);
             }
@@ -630,13 +662,26 @@ impl<'a> Lower<'a> {
         let sz = pick(self, ray.inverse, 0);
         let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
         let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
+        let fast = bvh_fast_math();
+        let fneg0 = fast.then(|| self.s.m.f32(0x8000_0000));
+        let neg_s = fneg0.map(|z| {
+            (
+                self.s.m.bin(c, Bin::Sub, z, sx),
+                self.s.m.bin(c, Bin::Sub, z, sy),
+            )
+        });
         let mut sheared = Vec::with_capacity(3);
         for r in p {
             let r = axes(self, r);
-            let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
-            let x = self.s.m.bin(c, Bin::Sub, r[0], x);
-            let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
-            let y = self.s.m.bin(c, Bin::Sub, r[1], y);
+            let (x, y) = if let Some((nsx, nsy)) = neg_s {
+                (self.fmad(nsx, r[2], r[0]), self.fmad(nsy, r[2], r[1]))
+            } else {
+                let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
+                let x = self.s.m.bin(c, Bin::Sub, r[0], x);
+                let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
+                let y = self.s.m.bin(c, Bin::Sub, r[1], y);
+                (x, y)
+            };
             let z = self.s.m.bin(c, Bin::Mul, sz, r[2]);
             sheared.push((x, y, z));
         }
@@ -645,9 +690,15 @@ impl<'a> Lower<'a> {
         };
         // p * q - r * s.
         let cross = |l: &mut Self, p: V, q: V, r: V, s: V| {
-            let a = l.s.m.bin(c, Bin::Mul, p, q);
-            let b = l.s.m.bin(c, Bin::Mul, r, s);
-            l.s.m.bin(c, Bin::Sub, a, b)
+            if let Some(z) = fneg0 {
+                let b = l.s.m.bin(c, Bin::Mul, r, s);
+                let neg_b = l.s.m.bin(c, Bin::Sub, z, b);
+                l.fmad(p, q, neg_b)
+            } else {
+                let a = l.s.m.bin(c, Bin::Mul, p, q);
+                let b = l.s.m.bin(c, Bin::Mul, r, s);
+                l.s.m.bin(c, Bin::Sub, a, b)
+            }
         };
         let u = cross(self, cx, by, cy, bx);
         let v = cross(self, ax, cy, ay, cx);
@@ -665,11 +716,17 @@ impl<'a> Lower<'a> {
         let inside = self.s.m.bin(c, Bin::Xor, outside, on);
         let det = self.s.m.bin(c, Bin::Add, v, w);
         let det = self.s.m.bin(c, Bin::Add, u, det);
-        let t = self.s.m.bin(c, Bin::Mul, u, az);
-        let t2 = self.s.m.bin(c, Bin::Mul, v, bz);
-        let t = self.s.m.bin(c, Bin::Add, t, t2);
-        let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
-        let t = self.s.m.bin(c, Bin::Add, t, t2);
+        let t = if fast {
+            let t = self.s.m.bin(c, Bin::Mul, u, az);
+            let t = self.fmad(v, bz, t);
+            self.fmad(w, cz, t)
+        } else {
+            let t = self.s.m.bin(c, Bin::Mul, u, az);
+            let t2 = self.s.m.bin(c, Bin::Mul, v, bz);
+            let t = self.s.m.bin(c, Bin::Add, t, t2);
+            let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
+            self.s.m.bin(c, Bin::Add, t, t2)
+        };
         // The distance is not negative: the numerator has the
         // denominator's sign (or is 0). Ordered compares: a denominator
         // of 0 or a NaN is a miss.
@@ -692,7 +749,7 @@ impl<'a> Lower<'a> {
 
 #[cfg(test)]
 mod bvh_miss_tests {
-    use super::{OCCLUSION, TEST_MISS, bvh_miss, note_program, occlusion_program};
+    use super::{OCCLUSION, TEST_FAST_MATH, TEST_MISS, bvh_fast_math, bvh_miss, note_program, occlusion_program};
 
     #[test]
     fn occlusion_program_matches_shadow_ray_containers_only() {
@@ -712,5 +769,14 @@ mod bvh_miss_tests {
         TEST_MISS.set(true);
         assert!(bvh_miss());
         TEST_MISS.set(false);
+    }
+
+    #[test]
+    fn test_fast_math_toggle_controls_bvh_fast_math() {
+        let was = TEST_FAST_MATH.replace(Some(true));
+        assert!(bvh_fast_math());
+        TEST_FAST_MATH.set(Some(false));
+        assert!(!bvh_fast_math());
+        TEST_FAST_MATH.set(was);
     }
 }

@@ -699,6 +699,144 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Standalone write-watch query snapshot that can be captured and held
+/// independently of the single global `JOURNAL.ahead` / `JOURNAL.kept` table.
+///
+/// Used by `VICTORY_SUBMIT_OVERLAP=1` so an upcoming submission can pre-collect
+/// write-watch results outside `Host::submitted` without disturbing an active
+/// submission's `ask_once` state. Every dirty page returned by the kernel is
+/// immediately recorded in `JOURNAL` so no reset write-watch bit is ever lost.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WatchSnapshot {
+    #[cfg_attr(not(test), allow(dead_code))]
+    asking: u64,
+    /// Sorted, disjoint `[first_page, last_page)` page intervals covered.
+    covered: Vec<(usize, usize)>,
+    /// Dirty `(page, asking)` records inside `covered` at capture time.
+    #[cfg_attr(not(test), allow(dead_code))]
+    written: Vec<(usize, u64)>,
+}
+
+impl WatchSnapshot {
+    /// Monotonic asking sequence assigned when this snapshot was captured.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn asking(&self) -> u64 {
+        self.asking
+    }
+
+    /// Returns `true` if no write-watched page intervals were captured.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.covered.is_empty()
+    }
+
+    /// Returns whether byte range `[start, end)` is fully covered by this snapshot.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn covers(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return true;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let pos = self.covered.partition_point(|&(a, _)| a <= first);
+        pos > 0 && self.covered[pos - 1].1 >= last
+    }
+
+    /// Queries dirty pages within `[start, end)` directly from this snapshot
+    /// without touching the global `JOURNAL.ahead` slot.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn writes_in(&self, start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+        if !self.covers(start, end) {
+            return None;
+        }
+        if start >= end {
+            return Some((self.asking, Vec::new()));
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let lo = self.written.partition_point(|&(p, _)| p < first);
+        let hi = self.written[lo..].partition_point(|&(p, _)| p < last) + lo;
+        Some((self.asking, self.written[lo..hi].to_vec()))
+    }
+}
+
+/// Captures an independent [`WatchSnapshot`] for `ranges` without modifying
+/// `JOURNAL.ahead` or `JOURNAL.kept`, so it may safely run concurrently with
+/// another submission that currently holds `ask_once`.
+pub(crate) fn snapshot(ranges: &[(usize, usize)]) -> WatchSnapshot {
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(start, end)| start < end && !published(start, end))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if pieces.is_empty() {
+        return WatchSnapshot::default();
+    }
+    pieces.sort_unstable();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k, first, last));
+        i = k;
+    }
+    let _held = Askings::hold_or_all(merged(
+        runs.iter().map(|&(.., first, last)| (first, last)).collect(),
+    ));
+    let (mut covered, mut written_raw) = (Vec::new(), Vec::new());
+    for &(i, k, first, last) in &runs {
+        if k - i >= 2 {
+            ask_run(&pieces[i..k], &mut covered, &mut written_raw);
+        } else if let Some(pages) = kernel_written(first, last) {
+            written_raw.extend(pages);
+            covered.push((first, last));
+        }
+    }
+    note_hot(&written_raw);
+    merge_ahead(&mut covered);
+    let mut j = journal_mut();
+    let now = next_asking();
+    for (page, parts) in written_raw {
+        j.note(page, parts, now);
+    }
+    let mut written = Vec::new();
+    let mut tmp = Vec::new();
+    for &(a, b) in &covered {
+        j.written_in_into(a, b, &mut tmp);
+        written.extend_from_slice(&tmp);
+    }
+    WatchSnapshot {
+        asking: now,
+        covered,
+        written,
+    }
+}
+
+/// Promotes a pre-captured [`WatchSnapshot`] into the submission's active
+/// `ask_once` table once the caller holds `Host::submitted`.
+///
+/// Assigns a fresh monotonic `ahead_asked` so per-shadow `last.asked` never
+/// moves backwards relative to any earlier submission's `watch::wrote` or
+/// refresh. Returns `true` when installed.
+pub(crate) fn install_snapshot(snap: &WatchSnapshot) -> bool {
+    if !once() || snap.covered.is_empty() {
+        return false;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    j.ahead.clone_from(&snap.covered);
+    j.kept = true;
+    KEPT.store(true, std::sync::atomic::Ordering::Release);
+    true
+}
+
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
@@ -5935,5 +6073,28 @@ mod ask_holds {
         assert!(done.load(SeqCst));
         // And all of them are let go.
         drop(Askings::hold(vec![(AT, AT + 20)]));
+    }
+
+    #[test]
+    fn watch_snapshot_covers_and_queries_independently() {
+        let p = super::PAGE;
+        let snap = super::WatchSnapshot {
+            asking: 42,
+            covered: vec![(10, 15), (20, 25)],
+            written: vec![(11, 30), (14, 42), (22, 41)],
+        };
+        assert_eq!(snap.asking(), 42);
+        assert!(!snap.is_empty());
+        assert!(snap.covers(10 * p, 15 * p));
+        assert!(snap.covers(11 * p + 128, 14 * p + 1));
+        assert!(!snap.covers(9 * p, 12 * p));
+        assert!(!snap.covers(14 * p, 21 * p));
+        assert!(snap.covers(20 * p, 25 * p));
+        assert!(snap.covers(0, 0));
+
+        assert_eq!(snap.writes_in(10 * p, 15 * p), Some((42, vec![(11, 30), (14, 42)])));
+        assert_eq!(snap.writes_in(12 * p, 14 * p), Some((42, vec![])));
+        assert_eq!(snap.writes_in(20 * p, 25 * p), Some((42, vec![(22, 41)])));
+        assert_eq!(snap.writes_in(15 * p, 20 * p), None);
     }
 }

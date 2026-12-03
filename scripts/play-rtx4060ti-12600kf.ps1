@@ -20,6 +20,16 @@ param(
     [switch]$NoZeroShadow,
     [switch]$NoUploadQueue,
     [switch]$NoNarrowBarriers,
+    [switch]$NoSubmitSplit,
+    [switch]$SubmitOverlap,
+    [switch]$GpuDetile,
+    [ValidateSet('off', 'plan', 'on')][string]$AsyncQueue = 'off',
+    [switch]$CompactPageDir,
+    [switch]$BvhFastMath,
+    [switch]$DxrShadows,
+    [switch]$SlotRemap,
+    [switch]$IsolatedPso,
+    [switch]$NoAmbientGtao,
     [switch]$PortConstants,
     [switch]$KeepWaterLight,
     [switch]$StockGraphics,
@@ -29,6 +39,8 @@ param(
     [ValidateRange(0, 1000)][int]$Fps = 60,
     [switch]$PrepareOnly,
     [switch]$NoPrepare,
+    [ValidateSet('gta5', 'legacy')][string]$ControlPreset = 'gta5',
+    [string]$ControlsFile = '',
     [string]$LodScale = '',
     [string]$GrassLod = '',
     [string]$Aniso = '',
@@ -162,6 +174,27 @@ if ($NoZeroShadow) { $zsOn = '0' } else { $zsOn = '1' }
 if ($PortConstants -and -not $NoZeroShadow) { $portConstOn = '1'; $wcBarOn = '1' } else { $portConstOn = '0'; $wcBarOn = '0' }
 if ($NoUploadQueue -or $portConstOn -eq '1') { $upqVal = '0' } else { $upqVal = '2' }
 if ($NoNarrowBarriers) { $narrowVal = '0' } else { $narrowVal = '1' }
+if ($NoSubmitSplit) { $splitVal = '0' } else { $splitVal = '1' }
+if ($SubmitOverlap) { $overlapVal = '1' } else { $overlapVal = '0' }
+if ($GpuDetile) { $gpuDetileVal = '1' } else { $gpuDetileVal = '0' }
+$asyncQVal = switch ($AsyncQueue) {
+    'plan' { 'plan' }
+    'on'   { '1' }
+    default { '0' }
+}
+if ($CompactPageDir) { $compactPageVal = '1' } else { $compactPageVal = '0' }
+if ($BvhFastMath) { $bvhFastVal = '1' } else { $bvhFastVal = '0' }
+if ($DxrShadows) { $dxrVal = '1' } else { $dxrVal = '0' }
+if ($SlotRemap) { $slotRemapVal = '1' } else { $slotRemapVal = '0' }
+if ($IsolatedPso) { $isoPsoVal = '1' } else { $isoPsoVal = '0' }
+if ($NoAmbientGtao) { $gtaoVal = '0' } else { $gtaoVal = '1' }
+$resolvedControlsFile = $ControlsFile
+if ([string]::IsNullOrWhiteSpace($resolvedControlsFile)) {
+    $defaultControls = Join-Path $env:LOCALAPPDATA 'victory\controls.txt'
+    if (Test-Path -LiteralPath $defaultControls) {
+        $resolvedControlsFile = $defaultControls
+    }
+}
 
 $tuned = @{
     # 1. NVIDIA Placed-Resource Slab allocator (16 MiB heaps instead of per-buffer CreateCommittedResource)
@@ -212,15 +245,31 @@ $tuned = @{
     VICTORY_ADAPTIVE_MIPS        = $adaptiveMips
     VICTORY_LEVELS_MIN_KB        = $levelsMin
     VICTORY_TEXTURE_ROOM_PERCENT = $texRoomPct
-    # 6. Local GDDR6 Constants + Zero-Shadow (32 GB RAM)
+    # 6. Local GDDR6 Constants + Zero-Shadow Tiered Routing (32 GB RAM)
     VICTORY_PORT_CONSTANTS       = $portConstOn
     # Keep 64-bit GPU buffers in 288 GB/s local GDDR6 VRAM (PORT_64BIT=1 forces 408-703 MB over PCIe 4.0 x8)
     VICTORY_PORT_64BIT           = '0'
     VICTORY_FAST_MEMORY          = '1'
     VICTORY_XMEM_COMMIT_SECTIONS = $zsOn
     VICTORY_ZERO_SHADOW          = $zsOn
+    VICTORY_ZERO_SHADOW_TIERED   = $zsOn
     VICTORY_WC_BAR               = $wcBarOn
     VICTORY_WC_BAR_MIN_KB        = '256'
+    # 6a. P0-P3 Submission Pipeline Split, Overlap, GPU Detile, Async Compute & DXR/Descriptor Gates
+    VICTORY_SUBMIT_SPLIT         = $splitVal
+    VICTORY_RELAY_COPY           = $splitVal
+    VICTORY_OFF_LINE             = $splitVal
+    VICTORY_ASK_FIRST            = $splitVal
+    VICTORY_HEAP_SYNC_FIRST      = $splitVal
+    VICTORY_PRESENT_ON_SEND      = $splitVal
+    VICTORY_SUBMIT_OVERLAP       = $overlapVal
+    VICTORY_GPU_DETILE           = $gpuDetileVal
+    VICTORY_ASYNC_QUEUE          = $asyncQVal
+    VICTORY_COMPACT_PAGE_DIR     = $compactPageVal
+    VICTORY_BVH_FAST_MATH        = $bvhFastVal
+    VICTORY_DXR_HW               = $dxrVal
+    VICTORY_SLOT_REMAP           = $slotRemapVal
+    VICTORY_ISOLATED_PSO         = $isoPsoVal
     # 6b. Upload & indirect batching:
     #     - VICTORY_SEND_BAR=0 when constants are in local GDDR6 (avoids 31 MB + 194k scattered
     #       CPU writes stalling the submitting thread over PCIe 4.0 x8 BAR1; enabled only with -PortConstants)
@@ -240,18 +289,26 @@ $tuned = @{
     VICTORY_AMBIENT              = '0.8'
     VICTORY_AMBIENT_AIR          = '0.5'
     VICTORY_AMBIENT_SPECULAR     = '1'
+    VICTORY_AMBIENT_GTAO         = $gtaoVal
+    VICTORY_AMBIENT_TEMPORAL     = $gtaoVal
     VICTORY_EARLY_DEPTH          = '1'
+    VICTORY_WATER_WAVE32_FIX     = '1'
     # Batch 3 shader fast paths: skip unbuilt BVH node reads (with occluded shadow stand-in) & scrub NaN/Inf
     VICTORY_BVH_MISS             = '1'
     VICTORY_NAN_SCRUB            = '1'
-    # 8. M3-M5 upgrades: 500 Hz low-latency input, 458k NVIDIA dynamic slots, generalized safe Wave32 widening
+    # 8. M3-M5 upgrades: 500 Hz low-latency input, GTA5 keyboard/mouse preset, 458k NVIDIA dynamic slots, safe Wave32
     VICTORY_INPUT_POLL_MS        = '2'
+    VICTORY_CONTROLS_PRESET      = $ControlPreset
     VICTORY_DYNAMIC_SLOTS        = '458752'
     VICTORY_WAVE_WIDE            = 'safe'
     # Cap mid-gameplay non-bake graphics PSO stalls at 120 ms (vs 500 ms default; 24 ms dropped first-seen NPC clothing/skin shaders)
     VICTORY_PIPELINE_WAIT_MS     = '120'
     # 9. Keep compute wait intact so character faces never break
     VICTORY_COMPUTE_WAIT_MS      = '5000'
+}
+
+if (-not [string]::IsNullOrWhiteSpace($resolvedControlsFile)) {
+    $tuned.VICTORY_CONTROLS_FILE = $resolvedControlsFile
 }
 
 if ($Dlss -ne 'off') {

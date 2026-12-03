@@ -143,9 +143,13 @@ pub(crate) struct IndexView {
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
+const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 const SHADER_RESOURCE: u32 = 0x40 | 0x80;
 
 thread_local! {
+    /// True while recording onto a native `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+    /// host list (`VICTORY_ASYNC_QUEUE=1`): transitions strip `PIXEL_SHADER_RESOURCE`.
+    static COMPUTE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While a draw is prepared (`State::bind`, then its targets' states):
     /// the depth target the draw only tests (0: none, or one it writes),
     /// and whether a view its shaders read is of that same texture.
@@ -595,6 +599,12 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Content-addressed deduplication cache for read-only (no CBV/UAV) dynamic
+    /// tables across different title table addresses within the same list:
+    /// `(title_heap, slot_count, content_hash) -> first dynamic slot`.
+    readonly_tables: std::collections::HashMap<(usize, u32, u64), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// True when recording onto a native `D3D12_COMMAND_LIST_TYPE_COMPUTE` host list.
+    compute_only: bool,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -650,6 +660,7 @@ impl State {
             crate::descriptor::release_dynamic_batch(self.dynamic.drain(..));
         }
         self.fresh_tables.clear();
+        self.readonly_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1468,11 +1479,19 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.clear();
+        self.readonly_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+    }
+
+    /// Marks whether the underlying host command list is a native COMPUTE list
+    /// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), restricting shader-resource barriers
+    /// to `NON_PIXEL_SHADER_RESOURCE (0x40)`.
+    pub(crate) fn set_compute_only(&mut self, compute_only: bool) {
+        self.compute_only = compute_only;
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -2035,6 +2054,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        COMPUTE_ONLY.set(self.compute_only);
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -3972,6 +3992,9 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        if crate::dxr_bvh::enabled() && crate::dxr_bvh::is_shadow_trace_shader(&p.name) {
+            let _ = crate::dxr_bvh::flush_builds(&list.list);
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
@@ -4837,7 +4860,7 @@ impl State {
                     if depth {
                         TESTED_DEPTH.set((reader.tested_depth, true));
                     }
-                    made.push((slot, first * 32));
+                    made.push((slot, crate::descriptor::host::HostHeap::dynamic_shader_slot(first) * 32));
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
@@ -4866,7 +4889,25 @@ impl State {
                     // need not do again.)
                     known.note_ready(list.epoch(), reader, depth);
                 }
-                made.push((slot, first * 32));
+                made.push((slot, crate::descriptor::host::HostHeap::dynamic_shader_slot(first) * 32));
+                continue;
+            }
+            // Content-level deduplication for pure read-only SRV tables: when identical
+            // descriptor records appear at another title table address in this list,
+            // reuse the existing dynamic descriptor run instead of consuming new slots.
+            let is_readonly_srv = !group.has_uav
+                && selected.is_empty()
+                && entries.iter().all(|u| u.kind != ResourceType::Cbv && u.kind != ResourceType::Uav);
+            let ro_key = (std::ptr::from_ref(heap) as usize, n, key.2);
+            if is_readonly_srv && let Some(&first) = self.readonly_tables.get(&ro_key) {
+                for u in entries.iter() {
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    if let Some(view) = crate::descriptor::view(handle) {
+                        readable(list, u.kind, &view);
+                    }
+                }
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                made.push((slot, crate::descriptor::host::HostHeap::dynamic_shader_slot(first) * 32));
                 continue;
             }
             let Some(first) = host.dynamic(n).or_else(|| {
@@ -4879,6 +4920,9 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            if is_readonly_srv {
+                self.readonly_tables.insert(ro_key, first);
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -5015,7 +5059,7 @@ impl State {
             }
             host.flush_table_batch(&mut batch);
             TABLE_BATCH.with(|b| *b.borrow_mut() = batch);
-            made.push((slot, first * 32));
+            made.push((slot, crate::descriptor::host::HostHeap::dynamic_shader_slot(first) * 32));
         }
         made
     }
@@ -6114,11 +6158,16 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
-            let state = if tested != 0 && tested == *resource {
-                TESTED_DEPTH.set((tested, true));
-                DEPTH_READ | SHADER_RESOURCE
+            let sr = if COMPUTE_ONLY.get() {
+                NON_PIXEL_SHADER_RESOURCE
             } else {
                 SHADER_RESOURCE
+            };
+            let state = if tested != 0 && tested == *resource {
+                TESTED_DEPTH.set((tested, true));
+                DEPTH_READ | sr
+            } else {
+                sr
             };
             if let Some(copy) = &copy {
                 crate::list::ensure_state_copy(list, copy, state);

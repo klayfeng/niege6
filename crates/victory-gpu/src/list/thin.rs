@@ -292,8 +292,9 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
-/// Lists of ours nobody uses, closed.
+/// Lists of ours nobody uses, closed (Direct vs Compute kept strictly apart).
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static BACKS_COMPUTE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
@@ -323,8 +324,9 @@ struct Inner {
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
-    /// The list of ours (0: none yet).
+    /// The list of ours (0: none yet), and whether its host list is a Compute list.
     back: usize,
+    back_compute: bool,
     /// That list was closed by the stream.
     closed: bool,
     /// Streams handed over, and of them translated (in order).
@@ -372,7 +374,9 @@ impl Recording {
                     return;
                 };
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    let (back, compute) = back_list(self.kind);
+                    inner.back = back as usize;
+                    inner.back_compute = compute;
                 }
                 (chunk, inner.back as This)
             };
@@ -398,7 +402,9 @@ impl Recording {
         let back = {
             let mut inner = held(&self.inner);
             if inner.back == 0 {
-                inner.back = back_list(self.kind) as usize;
+                let (back, compute) = back_list(self.kind);
+                inner.back = back as usize;
+                inner.back_compute = compute;
             }
             inner.back as This
         };
@@ -413,8 +419,10 @@ impl Recording {
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
+        let us = began.elapsed().as_micros() as u64;
         STATS[0].fetch_add(calls, Relaxed);
-        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        STATS[1].fetch_add(us, Relaxed);
+        crate::pipeline_stages::record(crate::pipeline_stages::Stage::Thin, us);
         closed
     }
 
@@ -455,7 +463,11 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            if inner.back_compute {
+                held(&BACKS_COMPUTE).push(inner.back);
+            } else {
+                held(&BACKS).push(inner.back);
+            }
         }
     }
 }
@@ -472,21 +484,25 @@ fn give_back(streams: Vec<Vec<u64>>) {
 
 /// A list of ours, closed (in the tests: none).
 #[cfg(test)]
-fn back_list(_kind: u32) -> This {
-    std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast()
+fn back_list(_kind: u32) -> (This, bool) {
+    (std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast(), false)
 }
 
-/// A list of ours, closed.
+/// A list of ours, closed, paired with whether its host list is a Compute list.
 #[cfg(not(test))]
-fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+fn back_list(kind: u32) -> (This, bool) {
+    let compute = super::use_compute_list(kind);
+    let pool = if compute { &BACKS_COMPUTE } else { &BACKS };
+    if let Some(back) = held(pool).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
-        return back as This;
+        return (back as This, compute);
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    let boxed = super::boxed(kind, std::ptr::null(), false);
+    let actual_compute = boxed.host.as_ref().is_some_and(|h| h.is_compute());
+    let list: This = Box::into_raw(boxed).cast_const().cast();
     super::close(list);
-    list
+    (list, actual_compute)
 }
 
 fn start() {

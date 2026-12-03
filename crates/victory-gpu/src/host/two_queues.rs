@@ -245,20 +245,9 @@ impl Plan {
     }
 }
 
-/// Whether submissions are planned for two queues
-/// (`VICTORY_ASYNC_QUEUE=plan`; off by default).
-///
-/// The gameplay frame is about 45 ms, and the card is busy for most of it
-/// running about 11,000 small commands at 130-140 W of its 220: it waits on
-/// itself more than it works. A frame timeline (tl.190) had the submission
-/// the title waited for stand 7.2 ms sent and not begun, behind other work
-/// on the one queue. The title runs part of its work on compute queues of
-/// its own, beside its drawing, and on the console that work overlaps.
-/// Whether giving it a host queue of its own is worth the work it takes is
-/// what this plan is for: how many submissions would go there, how many
-/// would stay for what they hold, and how many waits between the queues
-/// it would take. `VICTORY_ASYNC_QUEUE=1` (the queue itself) is not built:
-/// it plans and says so.
+/// Whether submissions are planned or routed across two queues
+/// (`VICTORY_ASYNC_QUEUE=plan` plans only; `VICTORY_ASYNC_QUEUE=1` runs
+/// eligible compute lists on a dedicated host compute queue).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_ASYNC_QUEUE").as_deref() {
@@ -267,14 +256,20 @@ pub(crate) fn on() -> bool {
             true
         }
         Ok("1") => {
-            tracing::warn!(
-                "VICTORY_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
-                 direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the direct queue"
+            tracing::info!(
+                "VICTORY_ASYNC_QUEUE=1: eligible title compute lists run on a dedicated host compute queue beside the direct queue"
             );
             true
         }
         _ => false,
     })
+}
+
+/// Whether live async compute queue execution is enabled (`VICTORY_ASYNC_QUEUE=1`).
+/// When `false`, even under `VICTORY_ASYNC_QUEUE=plan`, every host list stays Direct.
+pub(crate) fn live() -> bool {
+    static LIVE: OnceLock<bool> = OnceLock::new();
+    *LIVE.get_or_init(|| std::env::var("VICTORY_ASYNC_QUEUE").as_deref() == Ok("1"))
 }
 
 thread_local! {
@@ -393,7 +388,9 @@ const WAITS: usize = 12;
 
 /// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
 /// `card` and `steps` as there, `lists` its host lists, `finished` as there.
-pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
+/// Returns the [`Placed`] decision so live mode (`VICTORY_ASYNC_QUEUE=1`) can
+/// issue cross-queue GPU fence waits matching the planner's dependency graph.
+pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) -> Placed {
     let title = probe.title.map(|t| t.0);
     let ask = Ask {
         number,
@@ -436,6 +433,7 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
             STATS[COMPUTE_WAITS].fetch_add(1, Relaxed);
         }
     }
+    placed
 }
 
 /// For the frame-rate line.
@@ -445,12 +443,17 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let waits: f64 = s[WAITS..].iter().sum();
+    let mode = if live() {
+        "live per frame (VICTORY_ASYNC_QUEUE=1)"
+    } else {
+        "planned per frame (VICTORY_ASYNC_QUEUE=plan; everything runs on the direct queue)"
+    };
     tracing::info!(
-        "two host queues, planned per frame (VICTORY_ASYNC_QUEUE; everything runs on the direct queue): submissions of the \
+        "two host queues, {mode}: submissions of the \
          title's direct queue {:.1}, of its compute queues {:.1} ({:.1} lists), of its copy queues {:.1}, ours or not known {:.1}; \
          of the compute queues' submissions, {:.1} read a texture in both read states (a compute list would name the first \
          alone), {:.1} begin or end a texture in a drawing state and {:.1} copy depth twins (both stay on the direct queue), \
-         {:.1} name a texture in a drawing state now (moved on the direct queue first); {:.1} would go to a compute queue, \
+         {:.1} name a texture in a drawing state now (moved on the direct queue first); {:.1} go to the compute queue, \
          {:.1} of them without a wait; waits between the queues {waits:.1}, {:.1} of them by the compute queue: for copies in \
          the card's memory {:.1}, steps on the card {:.1}, textures {:.1}, memory values a flight of the other queue writes \
          {:.1}, tile mappings {:.1}, a texture's state moved first {:.1}, ours {:.1}",

@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -177,54 +177,410 @@ enum Does {
     Right(i8, i8),
 }
 
+/// Built-in keyboard/mouse mapping preset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Preset {
+    /// Original direct pad-letter stand-in (backwards-compatible default for legacy configs/tests).
+    #[default]
+    Legacy,
+    /// Full GTA V PC keyboard & mouse scheme with OnFoot / Driving / Flying state machine,
+    /// wheel-stick accumulator, scroll wheel pulses, chords, long-press macros, and ramps.
+    Gta5,
+}
+
+/// Active contextual mapping mode under [`Preset::Gta5`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputMode {
+    #[default]
+    OnFoot,
+    Driving,
+    Flying,
+}
+
+impl InputMode {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::OnFoot),
+            2 => Some(Self::Driving),
+            3 => Some(Self::Flying),
+            _ => None,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::OnFoot => 1,
+            Self::Driving => 2,
+            Self::Flying => 3,
+        }
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    fn label(self) -> &'static str {
+        match self {
+            Self::OnFoot => "OnFoot",
+            Self::Driving => "Driving",
+            Self::Flying => "Flying",
+        }
+    }
+}
+
+/// Optional external auto-mode override (0 = manual/auto-F, 1 = OnFoot, 2 = Driving, 3 = Flying).
+static AUTO_MODE: AtomicU8 = AtomicU8::new(0);
+/// Most recently active mode (for diagnostics / UI status queries).
+static ACTIVE_MODE: AtomicU8 = AtomicU8::new(1);
+/// Whether the user temporarily released cursor capture (`Right Alt` / `F10`).
+static CURSOR_FREE: AtomicBool = AtomicBool::new(false);
+
+/// Allows an external memory probe (e.g. `victory-game::InputContextProbe`) to
+/// drive the active input mode automatically. Pass `None` to return to manual/auto-F mode.
+pub fn set_auto_mode(mode: Option<InputMode>) {
+    AUTO_MODE.store(mode.map_or(0, InputMode::to_u8), Ordering::Relaxed);
+}
+
+/// Returns the currently active input mode.
+pub fn current_mode() -> InputMode {
+    InputMode::from_u8(ACTIVE_MODE.load(Ordering::Relaxed)).unwrap_or(InputMode::OnFoot)
+}
+
+pub(crate) fn cursor_free() -> bool {
+    CURSOR_FREE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn toggle_cursor_free() -> bool {
+    let prev = CURSOR_FREE.fetch_xor(true, Ordering::Relaxed);
+    !prev
+}
+
+/// GTA V PC default On-Foot key table (indices match [`FUNCTIONS`]).
+const GTA5_ONFOOT_KEYS: [[u8; 2]; 24] = [
+    [0x1B, b'P'], // menu: Esc, P
+    [b'V', 0],    // view: V (camera toggle; M triggers long-hold view macro)
+    [0x10, 0x0D], // a: Shift (sprint), Enter (confirm)
+    [b'R', 0x08], // b: R (reload / light melee), Backspace (back)
+    [0x20, 0],    // x: Space (jump / climb / dodge)
+    [b'F', 0],    // y: F (enter / exit vehicle)
+    [0x26, 0x04], // up: Up arrow, Middle mouse (phone)
+    [0x28, 0],    // down: Down arrow (Left Alt long-hold triggers character wheel)
+    [0x25, b'G'], // left: Left arrow, G (quick grenade / detonate)
+    [0x27, b'E'], // right: Right arrow, E (context interact / accessory)
+    [0x09, 0],    // lb: Tab (weapon wheel + wheel accumulator)
+    [b'Q', 0],    // rb: Q (cover)
+    [0x11, 0],    // ls: Ctrl (stealth / crouch)
+    [b'C', 0],    // rs: C (look behind)
+    [0x02, 0],    // lt: Right mouse (aim / lock-on)
+    [0x01, 0],    // rt: Left mouse (fire / heavy melee)
+    [b'W', 0],    // move_up
+    [b'S', 0],    // move_down
+    [b'A', 0],    // move_left
+    [b'D', 0],    // move_right
+    [b'I', 0],    // look_up (keyboard fallback)
+    [b'K', 0],    // look_down
+    [b'J', 0],    // look_left
+    [b'L', 0],    // look_right
+];
+
+/// GTA V PC default Driving key table (indices match [`FUNCTIONS`]).
+const GTA5_DRIVING_KEYS: [[u8; 2]; 24] = [
+    [0x1B, b'P'], // menu: Esc, P
+    [b'V', 0],    // view: V (camera)
+    [0x0D, 0],    // a: Enter (Space added if handbrake_a=true)
+    [b'R', 0x08], // b: R (cinematic cam), Backspace (back)
+    [0x09, 0],    // x: Tab (cycle vehicle weapon)
+    [b'F', 0],    // y: F (exit vehicle)
+    [0x26, 0x04], // up: Up arrow, Middle mouse (phone)
+    [0x28, 0],    // down: Down arrow
+    [0x25, b'Q'], // left: Left arrow, Q (radio wheel)
+    [0x27, b'H'], // right: Right arrow, H (headlights / convertible)
+    [0x02, 0x01], // lb: RMB aim / LMB drive-by fire
+    [0x20, 0],    // rb: Space handbrake (or LMB drive-by fire when handbrake_a=true)
+    [b'E', 0],    // ls: E (horn)
+    [b'C', 0],    // rs: C (look behind)
+    [b'S', 0],    // lt: S (brake / reverse)
+    [b'W', 0],    // rt: W (accelerate)
+    [0x10, 0],    // move_up: Shift (lean forward / pitch down)
+    [0x11, 0],    // move_down: Ctrl (lean back / wheelie)
+    [b'A', 0],    // move_left: A (steer left, ramped)
+    [b'D', 0],    // move_right: D (steer right, ramped)
+    [b'I', 0],    // look_up
+    [b'K', 0],    // look_down
+    [b'J', 0],    // look_left
+    [b'L', 0],    // look_right
+];
+
+/// GTA V PC default Flying key table (indices match [`FUNCTIONS`]).
+const GTA5_FLYING_KEYS: [[u8; 2]; 24] = [
+    [0x1B, b'P'], // menu
+    [b'V', 0],    // view
+    [0x20, 0x0D], // a: Space (fire weapons), Enter
+    [b'R', 0x08], // b: cinematic cam / back
+    [0x09, 0],    // x: Tab (cycle aircraft weapons)
+    [b'F', 0],    // y: F (exit / bail out)
+    [0x26, 0x04], // up: phone
+    [0x28, 0],    // down
+    [0x25, b'Q'], // left: radio / countermeasures
+    [0x27, b'H'], // right: headlights / landing lights
+    [b'A', 0],    // lb: A (yaw left)
+    [b'D', 0],    // rb: D (yaw right)
+    [b'G', 0],    // ls: G (landing gear)
+    [b'C', 0],    // rs: C (look behind)
+    [b'S', 0],    // lt: S (throttle down)
+    [b'W', 0],    // rt: W (throttle up)
+    [0x68, 0],    // move_up: Numpad 8 (pitch forward/down)
+    [0x65, 0],    // move_down: Numpad 5 (pitch back/up)
+    [0x64, 0],    // move_left: Numpad 4 (roll left)
+    [0x66, 0],    // move_right: Numpad 6 (roll right)
+    [b'I', 0],    // look_up
+    [b'K', 0],    // look_down
+    [b'J', 0],    // look_left
+    [b'L', 0],    // look_right
+];
+
 /// The keyboard and mouse controls (`VICTORY_CONTROLS_FILE`, written by the
 /// launcher; read again when it changes): keys per pad function, and the
 /// mouse moving the right stick.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Controls {
+    pub(crate) preset: Preset,
     keys: [[u8; 2]; 24],
+    driving_keys: [[u8; 2]; 24],
+    flying_keys: [[u8; 2]; 24],
     /// The mouse turns the camera (the right stick), and the cursor is
     /// hidden and kept in the window while the title is in front.
     pub(crate) mouse: bool,
     /// Mouse counts a second that push the stick all the way, at 1.0: 1200.
     sensitivity: f32,
+    /// Vertical sensitivity multiplier relative to horizontal.
+    sens_y_ratio: f32,
+    /// Sensitivity multiplier while aiming (LT held).
+    ads_scale: f32,
+    /// Nonlinear response curve exponent (1.0 = legacy linear, ~1.45 = fine micro-aim + fast turn).
+    mouse_curve: f32,
     invert_y: bool,
     /// The least deflection the stick is given when the mouse moves at all:
     /// a title ignores small ones (its own dead zone).
     deadzone: f32,
+    /// Mouse displacement multiplier while a radial wheel is held open.
+    wheel_sens: f32,
+    /// Automatically toggle OnFoot <-> Driving on pressing the enter/exit key (`F`).
+    mode_auto_f: bool,
+    /// Use `A` instead of `RB` as the driving handbrake (`Space`) and move drive-by fire to `RB`.
+    handbrake_a: bool,
+    /// When > 0, holding Shift pulses `A` every N ms for tap-to-sprint console configs (0 = hold A).
+    sprint_turbo_ms: u32,
+    /// Driving steering ramp-up time (ms) from 0 to full lock.
+    steer_ramp_ms: f32,
+    /// Driving steering return-to-center time (ms).
+    steer_return_ms: f32,
+    /// Driving throttle/brake ramp-up time (ms).
+    throttle_ramp_ms: f32,
+    /// Left-stick scale when holding the walk modifier on foot.
+    walk_scale: f32,
+    /// Enable mouse scroll wheel bindings (zoom while aiming, cycle weapons otherwise).
+    scroll_mode: bool,
+    /// Allow holding LMB in Flying mode to steer pitch/roll with the mouse.
+    mouse_flight: bool,
+    /// Extended GTA V special bindings (virtual keys, 0 = disabled).
+    special_ability_vk: u8,
+    interaction_menu_vk: u8,
+    walk_mod_vk: u8,
+    weapon_wheel_vk: u8,
+    char_wheel_vk: u8,
+    radio_wheel_vk: u8,
+    mode_onfoot_vk: u8,
+    mode_driving_vk: u8,
+    mode_flying_vk: u8,
+    cursor_toggle_vk: u8,
 }
 
 impl Default for Controls {
     fn default() -> Self {
-        Controls { keys: FUNCTIONS.map(|(_, _, keys)| keys), mouse: true, sensitivity: 1.0, invert_y: false, deadzone: 0.2 }
+        Controls {
+            preset: Preset::Legacy,
+            keys: FUNCTIONS.map(|(_, _, keys)| keys),
+            driving_keys: GTA5_DRIVING_KEYS,
+            flying_keys: GTA5_FLYING_KEYS,
+            mouse: true,
+            sensitivity: 1.0,
+            sens_y_ratio: 1.0,
+            ads_scale: 1.0,
+            mouse_curve: 1.0,
+            invert_y: false,
+            deadzone: 0.2,
+            wheel_sens: 1.0,
+            mode_auto_f: false,
+            handbrake_a: false,
+            sprint_turbo_ms: 0,
+            steer_ramp_ms: 0.0,
+            steer_return_ms: 0.0,
+            throttle_ramp_ms: 0.0,
+            walk_scale: 0.45,
+            scroll_mode: false,
+            mouse_flight: false,
+            special_ability_vk: 0,
+            interaction_menu_vk: 0,
+            walk_mod_vk: 0,
+            weapon_wheel_vk: 0,
+            char_wheel_vk: 0,
+            radio_wheel_vk: 0,
+            mode_onfoot_vk: 0,
+            mode_driving_vk: 0,
+            mode_flying_vk: 0,
+            cursor_toggle_vk: 0xA5, // Right Alt
+        }
     }
 }
 
 impl Controls {
-    /// Lines `<function> <key> [<key>]` (keys in hex), and `mouse 0|1`,
-    /// `sensitivity <x>`, `invert_y 0|1`, `deadzone <x>`. What is not
-    /// there keeps its default.
+    /// Complete GTA V PC keyboard & mouse preset.
+    pub(crate) fn gta5_default() -> Self {
+        Controls {
+            preset: Preset::Gta5,
+            keys: GTA5_ONFOOT_KEYS,
+            driving_keys: GTA5_DRIVING_KEYS,
+            flying_keys: GTA5_FLYING_KEYS,
+            mouse: true,
+            sensitivity: 1.0,
+            sens_y_ratio: 0.85,
+            ads_scale: 0.55,
+            mouse_curve: 1.45,
+            invert_y: false,
+            deadzone: 0.18,
+            wheel_sens: 1.0,
+            mode_auto_f: true,
+            handbrake_a: false,
+            sprint_turbo_ms: 0,
+            steer_ramp_ms: 120.0,
+            steer_return_ms: 70.0,
+            throttle_ramp_ms: 80.0,
+            walk_scale: 0.45,
+            scroll_mode: true,
+            mouse_flight: true,
+            special_ability_vk: 0x14, // Caps Lock -> LS + RS
+            interaction_menu_vk: b'M', // M -> long-hold View (650 ms)
+            walk_mod_vk: b'Z',         // Z -> slow walk (0.45 stick scale)
+            weapon_wheel_vk: 0x09,     // Tab -> LB + radial wheel stick
+            char_wheel_vk: 0xA4,       // Left Alt -> long-hold D-Pad Down + radial wheel stick
+            radio_wheel_vk: b'Q',      // Q (driving) -> D-Pad Left + radial wheel stick
+            mode_onfoot_vk: 0x74,      // F5
+            mode_driving_vk: 0x75,     // F6
+            mode_flying_vk: 0x76,      // F7
+            cursor_toggle_vk: 0xA5,    // Right Alt
+        }
+    }
+
+    pub(crate) fn cursor_toggle_vk(&self) -> u8 {
+        self.cursor_toggle_vk
+    }
+
+    fn apply_handbrake_layout(&mut self) {
+        if self.preset != Preset::Gta5 {
+            return;
+        }
+        // Index 2 = a, 10 = lb, 11 = rb.
+        if self.handbrake_a {
+            self.driving_keys[2] = [0x20, 0x0D]; // Space = A handbrake
+            self.driving_keys[10] = [0x02, 0];   // RMB = LB drive-by aim
+            self.driving_keys[11] = [0x01, 0];   // LMB = RB drive-by fire
+        }
+    }
+
+    /// Parses legacy and extended GTA V `controls.txt` directives.
+    /// Lines: `<function> <hex> [<hex>]`, `driving.<function> ...`, `flying.<function> ...`,
+    /// `preset gta5|legacy`, `mouse 0|1`, `sensitivity <x>`, `sens_y <x>`, `ads_scale <x>`,
+    /// `mouse_curve <x>`, `invert_y 0|1`, `deadzone <x>`, `wheel_sens <x>`, `mode_auto_f 0|1`,
+    /// `handbrake rb|a`, `sprint_turbo_ms <n>`, `steer_ramp_ms <x>`, `steer_return_ms <x>`,
+    /// `throttle_ramp_ms <x>`, `walk_scale <x>`, `scroll_mode 0|1`, `mouse_flight 0|1`,
+    /// and extended virtual-key bindings.
     fn parse(text: &str) -> Controls {
-        let mut c = Controls::default();
+        // Pre-scan for `preset` so explicit overrides always win regardless of line order.
+        let mut preset = Preset::Legacy;
         for line in text.lines() {
-            let mut words = line.split_whitespace();
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut words = trimmed.split_whitespace();
+            if words.next() == Some("preset") && let Some(val) = words.next() {
+                if val.eq_ignore_ascii_case("gta5") {
+                    preset = Preset::Gta5;
+                } else if val.eq_ignore_ascii_case("legacy") {
+                    preset = Preset::Legacy;
+                }
+            }
+        }
+        let mut c = match preset {
+            Preset::Gta5 => Controls::gta5_default(),
+            Preset::Legacy => Controls::default(),
+        };
+        let mut explicit_driving_rb_or_a = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut words = trimmed.split_whitespace();
             let Some(name) = words.next() else { continue };
             let number = |w: Option<&str>| w.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+            let hex_vk = |w: Option<&str>| w.and_then(|v| u8::from_str_radix(v, 16).ok());
             match name {
+                "preset" => {}
                 "mouse" => c.mouse = words.next() != Some("0"),
                 "invert_y" => c.invert_y = words.next() == Some("1"),
                 "sensitivity" => c.sensitivity = number(words.next()).map_or(c.sensitivity, |v| v.clamp(0.05, 20.0)),
+                "sens_y" => c.sens_y_ratio = number(words.next()).map_or(c.sens_y_ratio, |v| v.clamp(0.1, 4.0)),
+                "ads_scale" => c.ads_scale = number(words.next()).map_or(c.ads_scale, |v| v.clamp(0.1, 2.0)),
+                "mouse_curve" => c.mouse_curve = number(words.next()).map_or(c.mouse_curve, |v| v.clamp(0.5, 3.0)),
                 "deadzone" => c.deadzone = number(words.next()).map_or(c.deadzone, |v| v.clamp(0.0, 0.9)),
+                "wheel_sens" => c.wheel_sens = number(words.next()).map_or(c.wheel_sens, |v| v.clamp(0.1, 10.0)),
+                "mode_auto_f" => c.mode_auto_f = words.next() != Some("0"),
+                "handbrake" => c.handbrake_a = words.next().is_some_and(|w| w.eq_ignore_ascii_case("a")),
+                "sprint_turbo_ms" => {
+                    if let Some(ms) = words.next().and_then(|v| v.parse::<u32>().ok()) {
+                        c.sprint_turbo_ms = ms.min(500);
+                    }
+                }
+                "steer_ramp_ms" => c.steer_ramp_ms = number(words.next()).map_or(c.steer_ramp_ms, |v| v.clamp(0.0, 1000.0)),
+                "steer_return_ms" => c.steer_return_ms = number(words.next()).map_or(c.steer_return_ms, |v| v.clamp(0.0, 1000.0)),
+                "throttle_ramp_ms" => c.throttle_ramp_ms = number(words.next()).map_or(c.throttle_ramp_ms, |v| v.clamp(0.0, 1000.0)),
+                "walk_scale" => c.walk_scale = number(words.next()).map_or(c.walk_scale, |v| v.clamp(0.15, 1.0)),
+                "scroll_mode" => c.scroll_mode = words.next() != Some("0"),
+                "mouse_flight" => c.mouse_flight = words.next() != Some("0"),
+                "special_ability" => c.special_ability_vk = hex_vk(words.next()).unwrap_or(0),
+                "interaction_menu" => c.interaction_menu_vk = hex_vk(words.next()).unwrap_or(0),
+                "walk_mod" => c.walk_mod_vk = hex_vk(words.next()).unwrap_or(0),
+                "weapon_wheel" => c.weapon_wheel_vk = hex_vk(words.next()).unwrap_or(0),
+                "char_wheel" => c.char_wheel_vk = hex_vk(words.next()).unwrap_or(0),
+                "radio_wheel" => c.radio_wheel_vk = hex_vk(words.next()).unwrap_or(0),
+                "mode_onfoot" => c.mode_onfoot_vk = hex_vk(words.next()).unwrap_or(0),
+                "mode_driving" => c.mode_driving_vk = hex_vk(words.next()).unwrap_or(0),
+                "mode_flying" => c.mode_flying_vk = hex_vk(words.next()).unwrap_or(0),
+                "cursor_toggle" => c.cursor_toggle_vk = hex_vk(words.next()).unwrap_or(0),
                 _ => {
-                    if let Some(i) = FUNCTIONS.iter().position(|(n, ..)| *n == name) {
+                    let (target, func_name) = if let Some(rest) = name.strip_prefix("driving.") {
+                        if matches!(rest, "a" | "rb" | "lb") {
+                            explicit_driving_rb_or_a = true;
+                        }
+                        (&mut c.driving_keys, rest)
+                    } else if let Some(rest) = name.strip_prefix("flying.") {
+                        (&mut c.flying_keys, rest)
+                    } else if let Some(rest) = name.strip_prefix("onfoot.") {
+                        (&mut c.keys, rest)
+                    } else {
+                        (&mut c.keys, name)
+                    };
+                    if let Some(i) = FUNCTIONS.iter().position(|(n, ..)| *n == func_name) {
                         let mut keys = [0u8; 2];
                         for (key, word) in keys.iter_mut().zip(words) {
                             *key = u8::from_str_radix(word, 16).unwrap_or(0);
                         }
-                        c.keys[i] = keys;
+                        target[i] = keys;
                     }
                 }
             }
+        }
+        if !explicit_driving_rb_or_a {
+            c.apply_handbrake_layout();
         }
         c
     }
@@ -237,13 +593,13 @@ pub(crate) fn controls() -> Controls {
         stamp: Option<std::time::SystemTime>,
         controls: Controls,
     }
-    static READ: Mutex<Read> = Mutex::new(Read { looked: None, stamp: None, controls: Controls {
-        keys: [[0; 2]; 24],
-        mouse: true,
-        sensitivity: 1.0,
-        invert_y: false,
-        deadzone: 0.2,
-    } });
+    static READ: LazyLock<Mutex<Read>> = LazyLock::new(|| {
+        Mutex::new(Read {
+            looked: None,
+            stamp: None,
+            controls: Controls::default(),
+        })
+    });
     let mut read = lock(&READ);
     if read.looked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
         let first = read.looked.is_none();
@@ -254,62 +610,92 @@ pub(crate) fn controls() -> Controls {
             read.stamp = stamp;
             read.controls = match path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
                 Some(text) => Controls::parse(&text),
-                None => Controls::default(),
+                None => {
+                    if std::env::var("VICTORY_CONTROLS_PRESET")
+                        .ok()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("gta5"))
+                    {
+                        Controls::gta5_default()
+                    } else {
+                        Controls::default()
+                    }
+                }
             };
             if !first {
-                tracing::info!("controls read again from VICTORY_CONTROLS_FILE");
+                tracing::info!(preset = ?read.controls.preset, "controls read again from VICTORY_CONTROLS_FILE");
             }
         }
     }
     read.controls.clone()
 }
 
-/// The mouse as the stand-in pad sees it: buttons held, and the right
-/// stick it moves.
+/// The mouse as the stand-in pad sees it: buttons held, legacy right-stick
+/// vector, plus raw displacement/velocity/wheel deltas for the GTA V state machine.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Mouse {
     buttons: Vec<u8>,
     x: f32,
     y: f32,
+    dx: i32,
+    dy: i32,
+    vx: f32,
+    vy: f32,
+    wheel: i32,
+    dt: f32,
 }
 
 /// Mouse movement the title's window was told of since the last poll
 /// (raw input, `lifecycle`).
-static MOUSE_MOVED: [std::sync::atomic::AtomicI32; 2] = [const { std::sync::atomic::AtomicI32::new(0) }; 2];
+static MOUSE_MOVED: [AtomicI32; 2] = [const { AtomicI32::new(0) }; 2];
+/// Mouse wheel delta accumulated from `WM_MOUSEWHEEL` (`lifecycle`).
+static MOUSE_WHEEL: AtomicI32 = AtomicI32::new(0);
 
 pub(crate) fn mouse_moved(dx: i32, dy: i32) {
     MOUSE_MOVED[0].fetch_add(dx, Ordering::Relaxed);
     MOUSE_MOVED[1].fetch_add(dy, Ordering::Relaxed);
 }
 
+pub(crate) fn mouse_wheeled(delta: i32) {
+    MOUSE_WHEEL.fetch_add(delta, Ordering::Relaxed);
+}
+
 /// Mouse velocity (counts a second, smoothed over about 25 ms) to a stick:
 /// at least `deadzone` when it moves at all, all the way at 1200 counts a
-/// second times `sensitivity`.
-fn mouse_stick(vx: f32, vy: f32, c: &Controls) -> (f32, f32) {
-    let speed = vx.hypot(vy);
+/// second times `sensitivity`, shaped by `mouse_curve` and optional `scale`.
+fn mouse_stick_scaled(vx: f32, vy: f32, c: &Controls, scale: f32) -> (f32, f32) {
+    let sx = vx * scale;
+    let sy = vy * c.sens_y_ratio * scale;
+    let speed = sx.hypot(sy);
     let push = speed * c.sensitivity / 1200.0;
     if push < 0.01 {
         return (0.0, 0.0);
     }
-    let m = c.deadzone + (1.0 - c.deadzone) * push.min(1.0);
+    let shaped = push.min(1.0).powf(c.mouse_curve);
+    let m = c.deadzone + (1.0 - c.deadzone) * shaped;
     let flip = if c.invert_y { 1.0 } else { -1.0 };
-    (m * vx / speed, flip * m * vy / speed)
+    (m * sx / speed, flip * m * sy / speed)
 }
 
-fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
-    let has = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
-    // Shift, Ctrl and Alt as either of their keys; mouse buttons from the mouse.
-    let down = |vk: u8| match vk {
+fn mouse_stick(vx: f32, vy: f32, c: &Controls) -> (f32, f32) {
+    mouse_stick_scaled(vx, vy, c, 1.0)
+}
+
+fn key_is_down(keys: &[KeyState], mouse: &Mouse, vk: u8) -> bool {
+    let has = |code: u8| keys.iter().any(|k| k.virtual_key == code);
+    match vk {
         0 => false,
         0x01..=0x06 => mouse.buttons.contains(&vk),
         0x10 => has(0xA0) || has(0xA1),
         0x11 => has(0xA2) || has(0xA3),
         0x12 => has(0xA4) || has(0xA5),
         _ => has(vk),
-    };
+    }
+}
+
+fn eval_table(keys: &[KeyState], mouse: &Mouse, table: &[[u8; 2]; 24]) -> PadState {
     let mut pad = PadState::default();
     for (i, (_, does, _)) in FUNCTIONS.iter().enumerate() {
-        if !c.keys[i].iter().any(|&vk| down(vk)) {
+        if !table[i].iter().any(|&vk| key_is_down(keys, mouse, vk)) {
             continue;
         }
         match *does {
@@ -329,11 +715,378 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
     let clamp = |v: f32| v.clamp(-1.0, 1.0);
     (pad.left_x, pad.left_y) = (clamp(pad.left_x), clamp(pad.left_y));
     (pad.right_x, pad.right_y) = (clamp(pad.right_x), clamp(pad.right_y));
+    pad
+}
+
+fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
+    let mut pad = eval_table(keys, mouse, &c.keys);
     // The mouse's stick where it is pushed further than the keys'.
     if mouse.x.hypot(mouse.y) > pad.right_x.hypot(pad.right_y) {
         (pad.right_x, pad.right_y) = (mouse.x, mouse.y);
     }
     pad
+}
+
+/// Optional safe runtime memory probe configured via
+/// `VICTORY_INPUT_STATE_ADDR=<hex>[:<drive_mask>:<fly_mask>[:<menu_mask>]]`.
+#[cfg(windows)]
+fn poll_memory_context_probe() -> Option<InputMode> {
+    struct Spec {
+        addr: usize,
+        drive_mask: u32,
+        fly_mask: u32,
+    }
+    static SPEC: LazyLock<Option<Spec>> = LazyLock::new(|| {
+        let raw = std::env::var("VICTORY_INPUT_STATE_ADDR").ok()?;
+        let mut parts = raw.trim().split(':');
+        let parse_hex = |s: &str| {
+            let t = s.trim();
+            let c = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+            u64::from_str_radix(c, 16).ok()
+        };
+        let addr = usize::try_from(parse_hex(parts.next()?)?).ok()?;
+        if addr == 0 {
+            return None;
+        }
+        let drive_mask = parts.next().and_then(parse_hex).map_or(0x1, |v| v as u32);
+        let fly_mask = parts.next().and_then(parse_hex).map_or(0x2, |v| v as u32);
+        Some(Spec { addr, drive_mask, fly_mask })
+    });
+    let spec = SPEC.as_ref()?;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: VirtualQuery validates that the address is committed and readable before reading.
+    let ok = unsafe {
+        VirtualQuery(
+            spec.addr as *const c_void,
+            &mut mbi,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if ok == 0 || mbi.State != MEM_COMMIT {
+        return None;
+    }
+    let prot = mbi.Protect;
+    let readable = matches!(
+        prot & 0xFF,
+        PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE
+    ) && (prot & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+    if !readable {
+        return None;
+    }
+    // SAFETY: verified committed & readable page; unaligned u32 read avoids alignment UB.
+    let flags = unsafe { std::ptr::read_unaligned(spec.addr as *const u32) };
+    if spec.fly_mask != 0 && (flags & spec.fly_mask) != 0 {
+        Some(InputMode::Flying)
+    } else if spec.drive_mask != 0 && (flags & spec.drive_mask) != 0 {
+        Some(InputMode::Driving)
+    } else {
+        Some(InputMode::OnFoot)
+    }
+}
+
+#[cfg(not(windows))]
+fn poll_memory_context_probe() -> Option<InputMode> {
+    None
+}
+
+/// Stateful GTA V keyboard & mouse translator supporting OnFoot / Driving /
+/// Flying contexts, radial wheel stick accumulation, steering/throttle ramps,
+/// chords, long-press macros, and discrete scroll-wheel pulses.
+#[derive(Default)]
+struct InputMachine {
+    mode: InputMode,
+    /// Previous pressed states for edge detection: `[enter_exit, onfoot, driving, flying, interact_menu]`.
+    prev_edges: [bool; 5],
+    /// Timestamp (us) when auto-F last toggled modes (400 ms debounce).
+    last_auto_f_us: u64,
+    /// Timestamp (us) when `char_wheel_vk` (Left Alt) was first held.
+    char_wheel_since_us: Option<u64>,
+    /// Active hold-macro deadline (us) for `M` -> long-hold View (650 ms).
+    interaction_hold_until_us: u64,
+    /// Radial wheel accumulated virtual right-stick position (unit disk, does not snap back while held).
+    wheel_active: bool,
+    wheel_x: f32,
+    wheel_y: f32,
+    wheel_release_grace: u8,
+    /// Smooth steering and trigger ramp state for Driving mode.
+    steer_val: f32,
+    throttle_val: f32,
+    brake_val: f32,
+    /// Mouse-flight virtual stick state while holding LMB in Flying mode.
+    flight_x: f32,
+    flight_y: f32,
+    /// Pending scroll wheel pulses: `(button_bit, expire_at_us)`.
+    pulse_button: u32,
+    pulse_until_us: u64,
+    wheel_accum: i32,
+    /// Last published status `(mode, cursor_free)` to avoid redundant file writes.
+    last_published: Option<(InputMode, bool)>,
+}
+
+impl InputMachine {
+    fn publish_status(&mut self, mode: InputMode, free: bool) {
+        ACTIVE_MODE.store(mode.to_u8(), Ordering::Relaxed);
+        if self.last_published == Some((mode, free)) {
+            return;
+        }
+        self.last_published = Some((mode, free));
+        #[cfg(not(test))]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let dir = std::path::PathBuf::from(local).join("victory");
+            let _ = std::fs::create_dir_all(&dir);
+            let state = if free { "free" } else { "locked" };
+            let _ = std::fs::write(dir.join("input-mode.txt"), format!("{}|{}\n", mode.label(), state));
+        }
+    }
+
+    fn advance_ramp(cur: f32, target: f32, dt_ms: f32, up_ms: f32, return_ms: f32) -> f32 {
+        if target.abs() < 0.01 {
+            if return_ms <= 1.0 {
+                return 0.0;
+            }
+            let step = dt_ms / return_ms;
+            if cur > 0.0 {
+                (cur - step).max(0.0)
+            } else {
+                (cur + step).min(0.0)
+            }
+        } else {
+            // Instant counter-steer zero-crossing so reversing turn direction feels crisp.
+            let base = if cur * target < 0.0 { 0.0 } else { cur };
+            if up_ms <= 1.0 {
+                return target;
+            }
+            let step = dt_ms / up_ms;
+            if target > base {
+                (base + step).min(target)
+            } else {
+                (base - step).max(target)
+            }
+        }
+    }
+
+    fn evaluate(&mut self, keys: &[KeyState], mouse: &Mouse, c: &Controls, now_us: u64) -> PadState {
+        if c.preset == Preset::Legacy {
+            self.publish_status(InputMode::OnFoot, cursor_free());
+            return fallback_with(keys, mouse, c);
+        }
+
+        // 1. Resolve active context mode (external auto probe > manual F5/F6/F7 > auto-F toggle).
+        let auto_external = InputMode::from_u8(AUTO_MODE.load(Ordering::Relaxed))
+            .or_else(poll_memory_context_probe);
+        if let Some(m) = auto_external {
+            self.mode = m;
+        } else {
+            let onfoot_down = key_is_down(keys, mouse, c.mode_onfoot_vk);
+            let driving_down = key_is_down(keys, mouse, c.mode_driving_vk);
+            let flying_down = key_is_down(keys, mouse, c.mode_flying_vk);
+            // Index 5 in FUNCTIONS is `y` (enter / exit vehicle, default `F`).
+            let f_down = c.keys[5].iter().any(|&vk| key_is_down(keys, mouse, vk));
+
+            if onfoot_down && !self.prev_edges[1] {
+                self.mode = InputMode::OnFoot;
+            } else if driving_down && !self.prev_edges[2] {
+                self.mode = InputMode::Driving;
+            } else if flying_down && !self.prev_edges[3] {
+                self.mode = InputMode::Flying;
+            } else if c.mode_auto_f && f_down && !self.prev_edges[0] && now_us.saturating_sub(self.last_auto_f_us) >= 400_000 {
+                self.mode = match self.mode {
+                    InputMode::OnFoot => InputMode::Driving,
+                    InputMode::Driving | InputMode::Flying => InputMode::OnFoot,
+                };
+                self.last_auto_f_us = now_us;
+                self.steer_val = 0.0;
+                self.throttle_val = 0.0;
+                self.brake_val = 0.0;
+            }
+            self.prev_edges[0] = f_down;
+            self.prev_edges[1] = onfoot_down;
+            self.prev_edges[2] = driving_down;
+            self.prev_edges[3] = flying_down;
+        }
+        self.publish_status(self.mode, cursor_free());
+
+        // 2. Evaluate base mode key table.
+        let table = match self.mode {
+            InputMode::OnFoot => &c.keys,
+            InputMode::Driving => &c.driving_keys,
+            InputMode::Flying => &c.flying_keys,
+        };
+        let mut pad = eval_table(keys, mouse, table);
+        let dt_ms = (if mouse.dt > 0.0 { mouse.dt } else { 0.008 }) * 1000.0;
+
+        // 3. Driving smooth ramps & On-Foot walk/sprint enhancements.
+        match self.mode {
+            InputMode::OnFoot => {
+                self.steer_val = 0.0;
+                self.throttle_val = 0.0;
+                self.brake_val = 0.0;
+                if key_is_down(keys, mouse, c.walk_mod_vk) {
+                    pad.left_x *= c.walk_scale;
+                    pad.left_y *= c.walk_scale;
+                }
+                // Optional tap-to-sprint turbo while holding Shift (`a` primary slot 0x10).
+                if c.sprint_turbo_ms > 0
+                    && key_is_down(keys, mouse, 0x10)
+                    && !key_is_down(keys, mouse, 0x0D)
+                {
+                    let period_us = u64::from(c.sprint_turbo_ms.max(40)) * 1000;
+                    let on_half = (now_us % period_us) < (period_us / 2);
+                    if on_half {
+                        pad.buttons |= A;
+                    } else {
+                        pad.buttons &= !A;
+                    }
+                }
+            }
+            InputMode::Driving => {
+                self.steer_val = Self::advance_ramp(
+                    self.steer_val,
+                    pad.left_x,
+                    dt_ms,
+                    c.steer_ramp_ms,
+                    c.steer_return_ms,
+                );
+                self.throttle_val = Self::advance_ramp(
+                    self.throttle_val,
+                    pad.right_trigger,
+                    dt_ms,
+                    c.throttle_ramp_ms,
+                    20.0,
+                );
+                self.brake_val = Self::advance_ramp(
+                    self.brake_val,
+                    pad.left_trigger,
+                    dt_ms,
+                    c.throttle_ramp_ms,
+                    20.0,
+                );
+                pad.left_x = self.steer_val;
+                pad.right_trigger = self.throttle_val;
+                pad.left_trigger = self.brake_val;
+            }
+            InputMode::Flying => {
+                if c.mouse_flight && mouse.buttons.contains(&0x01) {
+                    let gain = c.sensitivity / 260.0;
+                    self.flight_x = (self.flight_x + mouse.dx as f32 * gain).clamp(-1.0, 1.0);
+                    self.flight_y = (self.flight_y - mouse.dy as f32 * gain).clamp(-1.0, 1.0);
+                    if self.flight_x.hypot(self.flight_y) > pad.left_x.hypot(pad.left_y) {
+                        pad.left_x = self.flight_x;
+                        pad.left_y = self.flight_y;
+                    }
+                } else {
+                    self.flight_x = 0.0;
+                    self.flight_y = 0.0;
+                }
+            }
+        }
+
+        // 4. Special ability chord (Caps Lock -> LS + RS).
+        if key_is_down(keys, mouse, c.special_ability_vk) {
+            pad.buttons |= LEFT_STICK | RIGHT_STICK;
+        }
+
+        // 5. Interaction menu long-press macro (M -> hold View for 650 ms).
+        let interact_down = key_is_down(keys, mouse, c.interaction_menu_vk);
+        if interact_down && !self.prev_edges[4] {
+            self.interaction_hold_until_us = now_us.saturating_add(650_000);
+        }
+        self.prev_edges[4] = interact_down;
+        if now_us < self.interaction_hold_until_us {
+            pad.buttons |= VIEW;
+        }
+
+        // 6. Character wheel long-hold detection (Left Alt held > 180 ms -> D-Pad Down).
+        let char_wheel_down = key_is_down(keys, mouse, c.char_wheel_vk);
+        let mut char_wheel_open = false;
+        if char_wheel_down {
+            let since = *self.char_wheel_since_us.get_or_insert(now_us);
+            if now_us.saturating_sub(since) >= 180_000 {
+                pad.buttons |= DOWN;
+                char_wheel_open = true;
+            }
+        } else {
+            self.char_wheel_since_us = None;
+        }
+
+        // 7. Radial wheel stick accumulator (weapon wheel Tab, character wheel Alt, driving radio Q).
+        let weapon_wheel_open = self.mode == InputMode::OnFoot && key_is_down(keys, mouse, c.weapon_wheel_vk);
+        let radio_wheel_open = self.mode == InputMode::Driving && key_is_down(keys, mouse, c.radio_wheel_vk);
+        let any_wheel_open = weapon_wheel_open || char_wheel_open || radio_wheel_open;
+
+        if any_wheel_open {
+            if !self.wheel_active {
+                self.wheel_active = true;
+                self.wheel_x = 0.0;
+                self.wheel_y = 0.0;
+            }
+            self.wheel_release_grace = 2;
+            let gain = c.wheel_sens * c.sensitivity / 220.0;
+            self.wheel_x += mouse.dx as f32 * gain;
+            let flip = if c.invert_y { 1.0 } else { -1.0 };
+            self.wheel_y += flip * mouse.dy as f32 * gain;
+            let mag = self.wheel_x.hypot(self.wheel_y);
+            if mag > 1.0 {
+                self.wheel_x /= mag;
+                self.wheel_y /= mag;
+            }
+            pad.right_x = self.wheel_x;
+            pad.right_y = self.wheel_y;
+        } else if self.wheel_release_grace > 0 {
+            // Keep final sector held briefly on release so the game registers the chosen slice.
+            self.wheel_release_grace -= 1;
+            pad.right_x = self.wheel_x;
+            pad.right_y = self.wheel_y;
+            if self.wheel_release_grace == 0 {
+                self.wheel_active = false;
+                self.wheel_x = 0.0;
+                self.wheel_y = 0.0;
+            }
+        } else {
+            self.wheel_active = false;
+            // Regular camera look with nonlinear curve + ADS scaling.
+            let is_aiming = self.mode == InputMode::OnFoot && pad.left_trigger > 0.5;
+            let scale = if is_aiming { c.ads_scale } else { 1.0 };
+            let (mx, my) = if mouse.vx != 0.0 || mouse.vy != 0.0 {
+                mouse_stick_scaled(mouse.vx, mouse.vy, c, scale)
+            } else {
+                (mouse.x * scale, mouse.y * scale)
+            };
+            if mx.hypot(my) > pad.right_x.hypot(pad.right_y) {
+                pad.right_x = mx;
+                pad.right_y = my;
+            }
+        }
+
+        // 8. Discrete mouse scroll-wheel pulse generator (45 ms pulse per detent).
+        if c.scroll_mode {
+            self.wheel_accum += mouse.wheel;
+            if self.wheel_accum.abs() >= 120 {
+                let up = self.wheel_accum > 0;
+                self.wheel_accum %= 120;
+                let aiming = self.mode == InputMode::OnFoot && pad.left_trigger > 0.5;
+                self.pulse_button = if aiming {
+                    if up { UP } else { DOWN }
+                } else if self.mode == InputMode::Driving || self.mode == InputMode::Flying {
+                    X
+                } else if up {
+                    LEFT
+                } else {
+                    RIGHT
+                };
+                self.pulse_until_us = now_us.saturating_add(45_000);
+            }
+            if now_us < self.pulse_until_us {
+                pad.buttons |= self.pulse_button;
+            }
+        }
+
+        pad
+    }
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -550,6 +1303,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Stateful GTA V keyboard & mouse translator.
+    machine: InputMachine,
 }
 
 pub struct Hub {
@@ -597,6 +1352,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                machine: InputMachine::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -696,7 +1452,8 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback_with(&keys, mouse, c), merged);
+            let stand_in = self.machine.evaluate(&keys, mouse, c, now);
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -705,7 +1462,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback_with(&keys, mouse, c)));
+        let fallback = (!any_pad).then(|| Value::Pad(self.machine.evaluate(&keys, mouse, c, now)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1473,13 +2230,14 @@ mod host {
         fn mouse(&mut self, c: &Controls) -> Mouse {
             use std::sync::atomic::Ordering::Relaxed;
             let (dx, dy) = (MOUSE_MOVED[0].swap(0, Relaxed), MOUSE_MOVED[1].swap(0, Relaxed));
+            let wheel = MOUSE_WHEEL.swap(0, Relaxed);
             let now = Instant::now();
             let dt = self.mouse.2.map_or(0.008, |t| now.duration_since(t).as_secs_f32()).clamp(0.001, 0.1);
             self.mouse.2 = Some(now);
-            if !focused() {
+            if !focused() || cursor_free() {
                 self.mouse.0 = 0.0;
                 self.mouse.1 = 0.0;
-                return Mouse::default();
+                return Mouse { dt, ..Default::default() };
             }
             let buttons = [0x01_u8, 0x02, 0x04, 0x05, 0x06]
                 .into_iter()
@@ -1487,14 +2245,14 @@ mod host {
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect();
             if !c.mouse {
-                return Mouse { buttons, ..Default::default() };
+                return Mouse { buttons, wheel, dt, ..Default::default() };
             }
             // Smoothed over about 25 ms: the title reads the pad once a frame.
             let a = (dt / 0.025).min(1.0);
             self.mouse.0 += (dx as f32 / dt - self.mouse.0) * a;
             self.mouse.1 += (dy as f32 / dt - self.mouse.1) * a;
             let (x, y) = mouse_stick(self.mouse.0, self.mouse.1, c);
-            Mouse { buttons, x, y }
+            Mouse { buttons, x, y, dx, dy, vx: self.mouse.0, vy: self.mouse.1, wheel, dt }
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -2119,5 +2877,94 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn gta5_preset_switches_onfoot_driving_flying_and_ramps_steering() {
+        let c = Controls::parse("preset gta5\nsteer_ramp_ms 100\nthrottle_ramp_ms 100\n");
+        let mut m = InputMachine::default();
+        let dt_mouse = Mouse { dt: 0.05, ..Default::default() };
+
+        // OnFoot: W moves left stick up, Space jumps (X), Shift sprints (A), RMB aims (LT), LMB fires (RT).
+        let aim_fire = Mouse { buttons: vec![0x01, 0x02], dt: 0.05, ..Default::default() };
+        let p = m.evaluate(&[key(b'W'), key(0x20), key(0xA0)], &aim_fire, &c, 100_000);
+        assert_eq!(p.left_y, 1.0);
+        assert_eq!(p.buttons & (X | A), X | A);
+        assert_eq!((p.left_trigger, p.right_trigger), (1.0, 1.0));
+
+        // Walk modifier Z scales left stick to walk_scale (0.45).
+        let p_walk = m.evaluate(&[key(b'W'), key(b'Z')], &dt_mouse, &c, 150_000);
+        assert!((p_walk.left_y - 0.45).abs() < 1e-4);
+
+        // Press F (enter vehicle) -> sends Y and toggles into Driving mode.
+        let p_enter = m.evaluate(&[key(b'F')], &dt_mouse, &c, 500_000);
+        assert_ne!(p_enter.buttons & Y, 0);
+        assert_eq!(m.mode, InputMode::Driving);
+        // Release F.
+        let _ = m.evaluate(&[], &dt_mouse, &c, 550_000);
+
+        // Driving: W ramps RT (throttle), D ramps left_x (steering), Space hits RB (handbrake), E hits LS (horn).
+        let p_drv1 = m.evaluate(&[key(b'W'), key(b'D'), key(0x20), key(b'E')], &dt_mouse, &c, 600_000);
+        assert!((p_drv1.right_trigger - 0.5).abs() < 1e-4);
+        assert!((p_drv1.left_x - 0.5).abs() < 1e-4);
+        assert_eq!(p_drv1.buttons & (RIGHT_SHOULDER | LEFT_STICK), RIGHT_SHOULDER | LEFT_STICK);
+        let p_drv2 = m.evaluate(&[key(b'W'), key(b'D')], &dt_mouse, &c, 650_000);
+        assert!((p_drv2.right_trigger - 1.0).abs() < 1e-4);
+        assert!((p_drv2.left_x - 1.0).abs() < 1e-4);
+
+        // Press F7 -> switch directly to Flying mode: A/D = LB/RB yaw, W = RT throttle, G = LS gear.
+        let _ = m.evaluate(&[key(0x76)], &dt_mouse, &c, 700_000);
+        assert_eq!(m.mode, InputMode::Flying);
+        let p_fly = m.evaluate(&[key(b'A'), key(b'W'), key(b'G')], &dt_mouse, &c, 750_000);
+        assert_eq!(p_fly.buttons & (LEFT_SHOULDER | LEFT_STICK), LEFT_SHOULDER | LEFT_STICK);
+        assert_eq!(p_fly.right_trigger, 1.0);
+    }
+
+    #[test]
+    fn gta5_wheel_stick_accumulates_and_chords_macros_scroll_work() {
+        let c = Controls::gta5_default();
+        let mut m = InputMachine::default();
+
+        // Hold Tab (weapon wheel LB) and nudge mouse right-up -> stick accumulates and stays locked even when dx=dy=0.
+        let move_ru = Mouse { dx: 150, dy: -150, dt: 0.016, ..Default::default() };
+        let p1 = m.evaluate(&[key(0x09)], &move_ru, &c, 100_000);
+        assert_ne!(p1.buttons & LEFT_SHOULDER, 0);
+        assert!(p1.right_x > 0.5 && p1.right_y > 0.5);
+        let still = Mouse { dt: 0.016, ..Default::default() };
+        let p2 = m.evaluate(&[key(0x09)], &still, &c, 116_000);
+        assert!((p2.right_x - p1.right_x).abs() < 1e-5 && (p2.right_y - p1.right_y).abs() < 1e-5);
+        // Release Tab -> grace frames keep sector for registration, then snap back to 0.
+        let p3 = m.evaluate(&[], &still, &c, 132_000);
+        assert!(p3.right_x > 0.5);
+        let _ = m.evaluate(&[], &still, &c, 148_000);
+        let p5 = m.evaluate(&[], &still, &c, 164_000);
+        assert_eq!((p5.right_x, p5.right_y), (0.0, 0.0));
+
+        // Caps Lock -> LS + RS chord; M -> 650 ms View hold macro.
+        let p_chord = m.evaluate(&[key(0x14), key(b'M')], &still, &c, 200_000);
+        assert_eq!(p_chord.buttons & (LEFT_STICK | RIGHT_STICK | VIEW), LEFT_STICK | RIGHT_STICK | VIEW);
+        let p_hold = m.evaluate(&[], &still, &c, 500_000);
+        assert_ne!(p_hold.buttons & VIEW, 0, "M macro holds View for 650 ms");
+        let p_done = m.evaluate(&[], &still, &c, 900_000);
+        assert_eq!(p_done.buttons & VIEW, 0);
+
+        // Scroll up while aiming (RMB) pulses D-Pad Up (sniper zoom) for 45 ms.
+        let scroll_aim = Mouse { buttons: vec![0x02], wheel: 120, dt: 0.016, ..Default::default() };
+        let p_zoom = m.evaluate(&[], &scroll_aim, &c, 1_000_000);
+        assert_ne!(p_zoom.buttons & UP, 0);
+        let p_zoom_end = m.evaluate(&[], &still, &c, 1_060_000);
+        assert_eq!(p_zoom_end.buttons & UP, 0);
+    }
+
+    #[test]
+    fn gta5_ads_scaling_and_nonlinear_curve_soften_micro_aim() {
+        let c = Controls::gta5_default();
+        let (hip_x, _) = mouse_stick_scaled(300.0, 0.0, &c, 1.0);
+        let (ads_x, _) = mouse_stick_scaled(300.0, 0.0, &c, c.ads_scale);
+        assert!(hip_x > ads_x && ads_x >= c.deadzone);
+        // Curve > 1.0 gives gentler push than linear (curve = 1.0) at low velocity.
+        let linear = Controls { mouse_curve: 1.0, ..c.clone() };
+        let (lin_x, _) = mouse_stick_scaled(300.0, 0.0, &linear, 1.0);
+        assert!(hip_x < lin_x);
     }
 }

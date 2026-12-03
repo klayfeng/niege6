@@ -113,6 +113,16 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
+fn left_out_for(shaders: &[Arc<Shader>], quarantined: bool) -> Option<&'static str> {
+    if let Some(why) = left_out(shaders) {
+        return Some(why);
+    }
+    if quarantined {
+        return Some("quarantined/poison pipeline (warm-bad or isolated worker crash), left out");
+    }
+    None
+}
+
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
@@ -143,13 +153,22 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let key = key.finalize().to_hex()[..32].to_owned();
         let scene_input = scene_input(&shaders);
         let bake_pass = graphics.as_ref().is_some_and(|g| g.bake_pass());
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input
             || bake_pass;
-        let left_out = left_out(&shaders);
+        let quarantined = super::isolated_worker::is_pipeline_quarantined(&key, &shaders);
+        if quarantined {
+            tracing::debug!(
+                pipeline = %key,
+                ?shaders,
+                "pipeline matched warm-bad/quarantine blacklist; left out"
+            );
+        }
+        let left_out = left_out_for(&shaders, quarantined);
         Pending {
             screen,
             scene_input,
@@ -161,7 +180,7 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
             completion: Completion::default(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            key,
             used: AtomicBool::new(false),
         }
     }
@@ -177,6 +196,31 @@ impl Pending {
     fn make(&self) {
         let mut published = false;
         self.made.get_or_init(|| {
+            if self.left_out.is_some() {
+                published = true;
+                return None;
+            }
+            if !self.shaders.is_empty() && super::isolated_worker::enabled() {
+                match super::isolated_worker::prewarm(
+                    &self.key,
+                    &self.shaders,
+                    self.graphics.as_deref(),
+                ) {
+                    super::isolated_worker::WorkerOutcome::Quarantined
+                    | super::isolated_worker::WorkerOutcome::Crashed(_)
+                    | super::isolated_worker::WorkerOutcome::TimedOut => {
+                        tracing::warn!(
+                            pipeline = %self.key,
+                            shaders = ?self.shaders,
+                            "skipping host pipeline compilation after isolated worker quarantine/failure"
+                        );
+                        published = true;
+                        return None;
+                    }
+                    super::isolated_worker::WorkerOutcome::Compiled
+                    | super::isolated_worker::WorkerOutcome::SpawnFailed => {}
+                }
+            }
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
@@ -849,5 +893,18 @@ mod tests {
         assert!(!world_g.bake_pass());
         let world = Pending::new(Vec::new(), Some(Box::new(world_g)));
         assert!(!world.is_bake_pass() && !world.screen);
+    }
+
+    #[test]
+    fn quarantined_pipelines_are_marked_left_out_and_never_compiled() {
+        assert!(left_out_for(&[], false).is_none());
+        let why = left_out_for(&[], true);
+        assert!(why.is_some());
+        let mut p = Pending::new(Vec::new(), None);
+        p.left_out = why;
+        let p = Arc::new(p);
+        assert!(ready(&p).is_none());
+        assert!(!now(&p));
+        assert!(p.made.get().is_none());
     }
 }

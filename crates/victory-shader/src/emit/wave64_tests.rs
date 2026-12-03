@@ -1052,3 +1052,55 @@ fn a_lane_mask_kept_in_vgpr_lanes_comes_back_whole_in_both_halves() {
     }
     eprintln!("ran on the hardware device: the kept mask, both halves");
 }
+
+#[test]
+fn water_wave32_fix_and_safety_gate_switches_compile_cleanly() {
+    // Verify `slot_remap`, `compact_page_dir`, `bvh_fast_math`, and `water_wave32_fix`
+    // test toggles and fingerprint separation without requiring a live GPU.
+    let prev_remap = super::shader::SLOT_REMAP_HERE.replace(Some(false));
+    let prev_compact = lower::TEST_COMPACT_PAGE_DIR.replace(Some(false));
+    let prev_fast = super::intersect::TEST_FAST_MATH.replace(Some(false));
+    let prev_water = lower::TEST_WATER_WAVE32_FIX.replace(Some(true));
+
+    let fp_base = super::translation_fingerprint();
+
+    super::shader::SLOT_REMAP_HERE.set(Some(true));
+    assert_ne!(super::translation_fingerprint(), fp_base);
+    super::shader::SLOT_REMAP_HERE.set(Some(false));
+
+    lower::TEST_COMPACT_PAGE_DIR.set(Some(true));
+    assert_ne!(super::translation_fingerprint(), fp_base);
+    lower::TEST_COMPACT_PAGE_DIR.set(Some(false));
+
+    super::intersect::TEST_FAST_MATH.set(Some(true));
+    assert_ne!(super::translation_fingerprint(), fp_base);
+    super::intersect::TEST_FAST_MATH.set(Some(false));
+
+    lower::TEST_WATER_WAVE32_FIX.set(Some(false));
+    assert_ne!(super::translation_fingerprint(), fp_base);
+
+    // Emit the wave64 reduction program under Wave32 with `slot_remap = true`
+    // and verify the static TDR safety gate accepts a clean non-loop branch.
+    let n = program(0xBF88_0000); // s_cbranch_execz
+    let p = ir::build(&n).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    assert!(!lower::unsafe_group_sync_for_wide(&p, &st, &HashSet::new()));
+    let promoted = lower::promoted_host_wide_loops(&p, &st);
+    assert!(promoted.is_empty());
+
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &n).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::Container::parse(&bytes).expect("empty container");
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    super::shader::SLOT_REMAP_HERE.set(Some(true));
+    lower::TEST_WATER_WAVE32_FIX.set(Some(true));
+    let emitted = super::emit(&c, &n, &p, &st, &io, &res);
+    assert!(emitted.is_ok(), "wave32 emit with slot_remap failed: {:?}", emitted.err());
+
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    super::shader::SLOT_REMAP_HERE.set(prev_remap);
+    lower::TEST_COMPACT_PAGE_DIR.set(prev_compact);
+    super::intersect::TEST_FAST_MATH.set(prev_fast);
+    lower::TEST_WATER_WAVE32_FIX.set(prev_water);
+}

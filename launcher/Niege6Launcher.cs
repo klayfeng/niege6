@@ -416,12 +416,18 @@ namespace Niege6Launcher
 
         // Page 1: Performance & GPU
         private CheckBox _chkZeroShadow;
+        private CheckBox _chkSubmitSplit;
+        private CheckBox _chkSubmitOverlap;
+        private CheckBox _chkGpuDetile;
         private CheckBox _chkUploadQueue;
         private CheckBox _chkNarrowBarriers;
         private DarkComboBox _cmbConstMode;
+        private DarkComboBox _cmbAsyncQueue;
         private DarkComboBox _cmbAdaptiveMips;
         private DarkComboBox _cmbPipelineWait;
         private DarkComboBox _cmbBuild;
+        private CheckBox _chkIsolatedPso;
+        private CheckBox _chkSlotRemap;
         private CheckBox _chkNoPrepare;
         private CheckBox _chkSkipPreflight;
 
@@ -432,10 +438,36 @@ namespace Niege6Launcher
         private TrackBar _trkAmbientAir;
         private Label _lblAmbientAirVal;
         private CheckBox _chkAmbientSpecular;
+        private CheckBox _chkAmbientGtao;
         private CheckBox _chkBvhMiss;
         private CheckBox _chkNanScrub;
+        private CheckBox _chkDxrShadows;
+        private CheckBox _chkCompactPageDir;
 
-        // Page 3: Overlay & Advanced
+        // Page 3: GTA5 Keyboard & Mouse Controls
+        private DarkComboBox _cmbControlPreset;
+        private DarkComboBox _cmbHandbrake;
+        private DarkComboBox _cmbSprintMode;
+        private CheckBox _chkModeAutoF;
+        private CheckBox _chkMouseLook;
+        private CheckBox _chkScrollMode;
+        private CheckBox _chkInvertY;
+        private CheckBox _chkMouseFlight;
+        private TrackBar _trkMouseSens;
+        private Label _lblMouseSensVal;
+        private TrackBar _trkAdsScale;
+        private Label _lblAdsScaleVal;
+        private TrackBar _trkMouseCurve;
+        private Label _lblMouseCurveVal;
+        private TrackBar _trkSteerRamp;
+        private Label _lblSteerRampVal;
+        private TrackBar _trkSensY;
+        private Label _lblSensYVal;
+        private TextBox _txtControlsMap;
+        private int _controlsCheatTab;
+        private readonly List<Button> _cheatTabBtns = new List<Button>();
+
+        // Page 4: Overlay & Advanced
         private CheckBox _chkMonitor;
         private TextBox _txtExtraEnv;
 
@@ -510,11 +542,13 @@ namespace Niege6Launcher
             Panel pageGraphics = BuildGraphicsPage();
             Panel pagePerf = BuildPerformancePage();
             Panel pageVisual = BuildVisualPage();
+            Panel pageControls = BuildControlsPage();
             Panel pageAdvanced = BuildAdvancedPage();
 
             _pages.Add(pageGraphics);
             _pages.Add(pagePerf);
             _pages.Add(pageVisual);
+            _pages.Add(pageControls);
             _pages.Add(pageAdvanced);
 
             foreach (Panel p in _pages)
@@ -691,10 +725,11 @@ namespace Niege6Launcher
                 "画面与画质设置",
                 "性能与显存调优",
                 "画面修复与光照",
+                "键鼠与操控设置",
                 "监控与高级参数"
             };
 
-            int y = S(14);
+            int y = S(10);
             for (int i = 0; i < titles.Length; i++)
             {
                 int pageIndex = i;
@@ -703,7 +738,7 @@ namespace Niege6Launcher
                 btn.TextAlign = ContentAlignment.MiddleLeft;
                 btn.Font = Theme.FontBodyBold;
                 btn.Location = new Point(S(12), y);
-                btn.Size = new Size(S(186), S(42));
+                btn.Size = new Size(S(186), S(38));
                 btn.FlatStyle = FlatStyle.Flat;
                 btn.FlatAppearance.BorderSize = 1;
                 btn.FlatAppearance.BorderColor = Theme.BgSidebar;
@@ -713,7 +748,7 @@ namespace Niege6Launcher
                 btn.Click += delegate { SwitchPage(pageIndex); };
                 _navButtons.Add(btn);
                 side.Controls.Add(btn);
-                y += S(50);
+                y += S(44);
             }
 
             // Quick utility links at sidebar bottom
@@ -925,75 +960,114 @@ namespace Niege6Launcher
             TableLayoutPanel stack = CreatePageStack();
             page.Controls.Add(stack);
 
-            CardPanel cardEngine = CreateStackCard(stack, "GPU 提交管线与底层内存重构开关", S(204));
-            TableLayoutPanel engGrid = CreateCardGrid(cardEngine, 2, 5, new float[] { 148, -100 }, new int[] { 27, 27, 27, 34, 34 });
+            CardPanel cardEngine = CreateStackCard(stack, "GPU 提交管线与底层内存重构开关 (P0-P2)", S(202));
+            TableLayoutPanel engGrid = CreateCardGrid(cardEngine, 4, 5, new float[] { 126, -50, 126, -50 }, new int[] { 26, 26, 26, 34, 34 });
 
-            _chkZeroShadow = CreateDockedCheckBox("启用 Zero-Shadow 零影子物理段共享 (减少拷贝与卡顿，画面闪烁时可取消)");
+            _chkSubmitSplit = CreateDockedCheckBox("启用双阶段异步提交拆分 (P0 推荐，省约 5-7 ms)");
+            _chkSubmitSplit.CheckedChanged += OnSettingChanged;
+            engGrid.Controls.Add(_chkSubmitSplit, 0, 0);
+            engGrid.SetColumnSpan(_chkSubmitSplit, 2);
+
+            _chkZeroShadow = CreateDockedCheckBox("启用 Zero-Shadow 分层零影子共享 (冷/流式零拷贝)");
             _chkZeroShadow.CheckedChanged += OnSettingChanged;
-            engGrid.Controls.Add(_chkZeroShadow, 0, 0);
+            engGrid.Controls.Add(_chkZeroShadow, 2, 0);
             engGrid.SetColumnSpan(_chkZeroShadow, 2);
 
-            _chkUploadQueue = CreateDockedCheckBox("启用异步 COPY 缓冲上传队列 (Batch 3，大块缓冲走独立拷贝队列)");
+            _chkUploadQueue = CreateDockedCheckBox("启用异步 COPY 缓冲上传队列 (Batch 3)");
             _chkUploadQueue.CheckedChanged += OnSettingChanged;
             engGrid.Controls.Add(_chkUploadQueue, 0, 1);
             engGrid.SetColumnSpan(_chkUploadQueue, 2);
 
-            _chkNarrowBarriers = CreateDockedCheckBox("启用细粒度 Enhanced Barriers 屏障 (Batch 3，减少全局 GPU 停顿)");
+            _chkNarrowBarriers = CreateDockedCheckBox("启用细粒度 Enhanced Barriers 屏障 (Batch 3)");
             _chkNarrowBarriers.CheckedChanged += OnSettingChanged;
-            engGrid.Controls.Add(_chkNarrowBarriers, 0, 2);
+            engGrid.Controls.Add(_chkNarrowBarriers, 2, 1);
             engGrid.SetColumnSpan(_chkNarrowBarriers, 2);
+
+            _chkSubmitOverlap = CreateDockedCheckBox("启用前后批重叠写监视预采集 (P2 实验开关)");
+            _chkSubmitOverlap.CheckedChanged += OnSettingChanged;
+            engGrid.Controls.Add(_chkSubmitOverlap, 0, 2);
+            engGrid.SetColumnSpan(_chkSubmitOverlap, 2);
+
+            _chkGpuDetile = CreateDockedCheckBox("启用 GPU Compute GFX10.3 大纹理计算解平铺 (P2)");
+            _chkGpuDetile.CheckedChanged += OnSettingChanged;
+            engGrid.Controls.Add(_chkGpuDetile, 2, 2);
+            engGrid.SetColumnSpan(_chkGpuDetile, 2);
 
             engGrid.Controls.Add(CreateGridLabel("常量堆驻留策略"), 0, 3);
             _cmbConstMode = CreateDockedCombo(new OptionItem[]
             {
-                new OptionItem("local", "本地 GDDR6 + 延迟脏页比对 (PCIe x8 显卡推荐)"),
-                new OptionItem("port", "跨总线 PortConstants + WC_BAR (A/B 对照模式)")
+                new OptionItem("local", "本地 GDDR6 + 延迟比对 (推荐)"),
+                new OptionItem("port", "跨总线 PortConstants + WC_BAR")
             });
             _cmbConstMode.SelectedIndexChanged += OnSettingChanged;
             engGrid.Controls.Add(_cmbConstMode, 1, 3);
 
+            engGrid.Controls.Add(CreateGridLabel("Async Compute"), 2, 3);
+            _cmbAsyncQueue = CreateDockedCombo(new OptionItem[]
+            {
+                new OptionItem("off", "关闭 (单 Direct 队列，稳定)"),
+                new OptionItem("plan", "统计评估 (plan 采样日志)"),
+                new OptionItem("on", "开启真双队列 (P2 实验)")
+            });
+            _cmbAsyncQueue.SelectedIndexChanged += OnSettingChanged;
+            engGrid.Controls.Add(_cmbAsyncQueue, 3, 3);
+
             engGrid.Controls.Add(CreateGridLabel("动态 Mip-0 降级"), 0, 4);
             _cmbAdaptiveMips = CreateDockedCombo(new OptionItem[]
             {
-                new OptionItem("auto", "自动识别显存 (16 GB 关闭 / 8 GB 开启)"),
-                new OptionItem("1", "强制开启 (显存高压时暂缓 Mip-0 防爆显存)"),
-                new OptionItem("0", "强制关闭 (始终保留最高清 Mip-0 贴图)")
+                new OptionItem("auto", "自动识别显存 (16G 关 / 8G 开)"),
+                new OptionItem("1", "强制开启 (显存高压保帧率)"),
+                new OptionItem("0", "强制关闭 (始终保留高清 Mip-0)")
             });
             _cmbAdaptiveMips.SelectedIndexChanged += OnSettingChanged;
             engGrid.Controls.Add(_cmbAdaptiveMips, 1, 4);
+            engGrid.SetColumnSpan(_cmbAdaptiveMips, 3);
 
-            CardPanel cardBuild = CreateStackCard(stack, "管线编译、启动流程与构建版本", S(182));
-            TableLayoutPanel bldGrid = CreateCardGrid(cardBuild, 2, 4, new float[] { 148, -100 }, new int[] { 34, 34, 29, 29 });
+            CardPanel cardBuild = CreateStackCard(stack, "管线编译、描述符扩展与构建版本 (P0-P3)", S(176));
+            TableLayoutPanel bldGrid = CreateCardGrid(cardBuild, 4, 4, new float[] { 126, -50, 126, -50 }, new int[] { 34, 28, 28, 24 });
 
             bldGrid.Controls.Add(CreateGridLabel("管线等待上限"), 0, 0);
             _cmbPipelineWait = CreateDockedCombo(new OptionItem[]
             {
-                new OptionItem("120", "120 ms (推荐，兼顾流畅度并防止 NPC 变白模)"),
-                new OptionItem("250", "250 ms (更保守，进一步减少新材质漏画)"),
-                new OptionItem("500", "500 ms (上游默认，切场景可能短暂顿卡)"),
-                new OptionItem("24", "24 ms (极限压低卡顿，可能偶发未预热贴图缺失)")
+                new OptionItem("120", "120 ms (推荐，防 NPC 变白模)"),
+                new OptionItem("250", "250 ms (更保守，减少漏材质)"),
+                new OptionItem("500", "500 ms (上游默认)"),
+                new OptionItem("24", "24 ms (极限降卡顿)")
             });
             _cmbPipelineWait.SelectedIndexChanged += OnSettingChanged;
             bldGrid.Controls.Add(_cmbPipelineWait, 1, 0);
 
-            bldGrid.Controls.Add(CreateGridLabel("可执行构建版本"), 0, 1);
+            bldGrid.Controls.Add(CreateGridLabel("可执行构建版本"), 2, 0);
             _cmbBuild = CreateDockedCombo(new OptionItem[]
             {
-                new OptionItem("release", "Release 发布版 (target\\release\\victory.exe)"),
-                new OptionItem("diag", "Diag 诊断版 (target\\diag\\victory.exe)")
+                new OptionItem("release", "Release 发布版 (推荐)"),
+                new OptionItem("diag", "Diag 诊断版")
             });
             _cmbBuild.SelectedIndexChanged += OnSettingChanged;
-            bldGrid.Controls.Add(_cmbBuild, 1, 1);
+            bldGrid.Controls.Add(_cmbBuild, 3, 0);
 
-            _chkNoPrepare = CreateDockedCheckBox("跳过启动前着色器翻译与管线预热 (-NoPrepare，已预热过可直接秒进游戏)");
+            _chkIsolatedPso = CreateDockedCheckBox("启用常驻隔离 PSO 子进程池 (P3，防驱动编译崩溃)");
+            _chkIsolatedPso.CheckedChanged += OnSettingChanged;
+            bldGrid.Controls.Add(_chkIsolatedPso, 0, 1);
+            bldGrid.SetColumnSpan(_chkIsolatedPso, 2);
+
+            _chkSlotRemap = CreateDockedCheckBox("启用单堆稀疏描述符重映射 (P3，突破 N 卡 1M 限制)");
+            _chkSlotRemap.CheckedChanged += OnSettingChanged;
+            bldGrid.Controls.Add(_chkSlotRemap, 2, 1);
+            bldGrid.SetColumnSpan(_chkSlotRemap, 2);
+
+            _chkNoPrepare = CreateDockedCheckBox("跳过启动前着色器翻译与预热 (-NoPrepare)");
             _chkNoPrepare.CheckedChanged += OnSettingChanged;
             bldGrid.Controls.Add(_chkNoPrepare, 0, 2);
             bldGrid.SetColumnSpan(_chkNoPrepare, 2);
 
             _chkSkipPreflight = CreateDockedCheckBox("跳过启动前 DLSS 沙盒预检 (-SkipPreflight)");
             _chkSkipPreflight.CheckedChanged += OnSettingChanged;
-            bldGrid.Controls.Add(_chkSkipPreflight, 0, 3);
+            bldGrid.Controls.Add(_chkSkipPreflight, 2, 2);
             bldGrid.SetColumnSpan(_chkSkipPreflight, 2);
+
+            bldGrid.Controls.Add(CreateHintLabel("提示：BCPack CPU 多路加速、位图分桶描述符池、着色器缓存指纹修复与毒丸黑名单拦截均已默认自动启用。"), 0, 3);
+            bldGrid.SetColumnSpan(bldGrid.GetControlFromPosition(0, 3), 4);
 
             return page;
         }
@@ -1006,25 +1080,28 @@ namespace Niege6Launcher
             TableLayoutPanel stack = CreatePageStack();
             page.Controls.Add(stack);
 
-            CardPanel cardFixes = CreateStackCard(stack, "N 卡画面异常修复", S(172));
-            TableLayoutPanel fixGrid = CreateCardGrid(cardFixes, 1, 4, new float[] { -100 }, new int[] { 30, 30, 30, 26 });
+            CardPanel cardFixes = CreateStackCard(stack, "N 卡画面异常修复与 Wave32 保护", S(142));
+            TableLayoutPanel fixGrid = CreateCardGrid(cardFixes, 2, 3, new float[] { -50, -50 }, new int[] { 28, 28, 24 });
 
-            _chkFixWaterBlocks = CreateDockedCheckBox("自动屏蔽 N 卡 Wave32 海水黑方块着色器 (推荐，额外节省约 15 ms GPU)");
+            _chkFixWaterBlocks = CreateDockedCheckBox("自动屏蔽 N 卡 Wave32 海水黑方块着色器 (推荐；取消勾选可测试新版 Wave32 水体修复 -KeepWaterLight)");
             _chkFixWaterBlocks.CheckedChanged += OnSettingChanged;
             fixGrid.Controls.Add(_chkFixWaterBlocks, 0, 0);
+            fixGrid.SetColumnSpan(_chkFixWaterBlocks, 2);
 
-            _chkBvhMiss = CreateDockedCheckBox("开启 BVH_MISS 快速路径 (无光追时跳过未构建加速结构读取)");
+            _chkBvhMiss = CreateDockedCheckBox("开启 BVH_MISS 快速路径 (无光追时跳过未构建加速结构)");
             _chkBvhMiss.CheckedChanged += OnSettingChanged;
             fixGrid.Controls.Add(_chkBvhMiss, 0, 1);
 
-            _chkNanScrub = CreateDockedCheckBox("开启着色器 NaN/Inf 清理 (防止偶发高光炸屏与白块)");
+            _chkNanScrub = CreateDockedCheckBox("开启着色器 NaN/Inf 清理 (防止偶发高光白屏)");
             _chkNanScrub.CheckedChanged += OnSettingChanged;
-            fixGrid.Controls.Add(_chkNanScrub, 0, 2);
+            fixGrid.Controls.Add(_chkNanScrub, 1, 1);
 
-            fixGrid.Controls.Add(CreateHintLabel("说明：以上修复均针对 NVIDIA RTX 实测验证；取消勾选海水屏蔽等同于传入 -KeepWaterLight。"), 0, 3);
+            Label lblFixHint = CreateHintLabel("说明：已默认开启 Wave32 安全门禁与跨半波水体同步修复；若想体验完整水体透射光可取消勾选第一项。");
+            fixGrid.Controls.Add(lblFixHint, 0, 2);
+            fixGrid.SetColumnSpan(lblFixHint, 2);
 
-            CardPanel cardLight = CreateStackCard(stack, "无光追环境光补偿与通透度微调", S(176));
-            TableLayoutPanel lgtGrid = CreateCardGrid(cardLight, 4, 3, new float[] { 128, 240, 58, -100 }, new int[] { 40, 40, 34 });
+            CardPanel cardLight = CreateStackCard(stack, "环境光补偿、屏幕空间 GTAO 与混合 DXR 1.1 光追试点", S(244));
+            TableLayoutPanel lgtGrid = CreateCardGrid(cardLight, 4, 5, new float[] { 126, 236, 56, -100 }, new int[] { 38, 38, 28, 28, 24 });
 
             lgtGrid.Controls.Add(CreateGridLabel("环境光强度"), 0, 0);
             _trkAmbient = CreateDockedTrackBar(0, 150, 80, 10);
@@ -1032,7 +1109,7 @@ namespace Niege6Launcher
             lgtGrid.Controls.Add(_trkAmbient, 1, 0);
             _lblAmbientVal = CreateGridValueLabel("0.80");
             lgtGrid.Controls.Add(_lblAmbientVal, 2, 0);
-            lgtGrid.Controls.Add(CreateHintLabel("推荐 0.80，防止无光追室内与人物背光面死黑"), 3, 0);
+            lgtGrid.Controls.Add(CreateHintLabel("推荐 0.80，防止无光追室内与背光面死黑"), 3, 0);
 
             lgtGrid.Controls.Add(CreateGridLabel("大气散射雾上限"), 0, 1);
             _trkAmbientAir = CreateDockedTrackBar(0, 200, 50, 10);
@@ -1040,14 +1117,235 @@ namespace Niege6Launcher
             lgtGrid.Controls.Add(_trkAmbientAir, 1, 1);
             _lblAmbientAirVal = CreateGridValueLabel("0.50");
             lgtGrid.Controls.Add(_lblAmbientAirVal, 2, 1);
-            lgtGrid.Controls.Add(CreateHintLabel("推荐 0.50，数值越低室内越通透不发白雾"), 3, 1);
+            lgtGrid.Controls.Add(CreateHintLabel("推荐 0.50，数值越低室内越通透不发雾"), 3, 1);
 
-            _chkAmbientSpecular = CreateDockedCheckBox("启用环境镜面反射补全 (VICTORY_AMBIENT_SPECULAR=1，金属与地面更有质感)");
+            _chkAmbientSpecular = CreateDockedCheckBox("启用环境镜面反射补全 (金属与水面质感)");
             _chkAmbientSpecular.CheckedChanged += OnSettingChanged;
             lgtGrid.Controls.Add(_chkAmbientSpecular, 0, 2);
-            lgtGrid.SetColumnSpan(_chkAmbientSpecular, 4);
+            lgtGrid.SetColumnSpan(_chkAmbientSpecular, 2);
+
+            _chkAmbientGtao = CreateDockedCheckBox("启用增强屏幕空间 GTAO 折痕与时间滤波去噪 (P1 推荐)");
+            _chkAmbientGtao.CheckedChanged += OnSettingChanged;
+            lgtGrid.Controls.Add(_chkAmbientGtao, 2, 2);
+            lgtGrid.SetColumnSpan(_chkAmbientGtao, 2);
+
+            _chkDxrShadows = CreateDockedCheckBox("启用混合 DXR 1.1 硬件光追阴影试点 (P3，RTX 实验)");
+            _chkDxrShadows.CheckedChanged += OnSettingChanged;
+            lgtGrid.Controls.Add(_chkDxrShadows, 0, 3);
+            lgtGrid.SetColumnSpan(_chkDxrShadows, 2);
+
+            _chkCompactPageDir = CreateDockedCheckBox("启用 4B 紧凑 40 位页目录与 BVH 快速求交 (P2 光追提速)");
+            _chkCompactPageDir.CheckedChanged += OnSettingChanged;
+            lgtGrid.Controls.Add(_chkCompactPageDir, 2, 3);
+            lgtGrid.SetColumnSpan(_chkCompactPageDir, 2);
+
+            Label lblRtHint = CreateHintLabel("提示：混合 DXR 1.1 仅先接管阴影射线以避开材质回查开销，不支持 DXR 1.1 时自动无损回退。");
+            lgtGrid.Controls.Add(lblRtHint, 0, 4);
+            lgtGrid.SetColumnSpan(lblRtHint, 4);
 
             return page;
+        }
+
+        private Panel BuildControlsPage()
+        {
+            Panel page = new Panel();
+            page.BackColor = Theme.BgWindow;
+
+            TableLayoutPanel stack = CreatePageStack();
+            page.Controls.Add(stack);
+
+            // Card 1: Scheme & Context Mode
+            CardPanel cardScheme = CreateStackCard(stack, "GTA5 风格键鼠方案与驾驶/步行状态机", S(124));
+            TableLayoutPanel schGrid = CreateCardGrid(cardScheme, 4, 3, new float[] { 112, -50, 108, -50 }, new int[] { 29, 29, 24 });
+
+            schGrid.Controls.Add(CreateGridLabel("键鼠操控方案"), 0, 0);
+            _cmbControlPreset = CreateDockedCombo(new OptionItem[]
+            {
+                new OptionItem("gta5", "GTA5 PC 标准键鼠 (三态切换，推荐)"),
+                new OptionItem("legacy", "原版手柄字母直译 (Legacy 兼容)")
+            });
+            _cmbControlPreset.SelectedIndexChanged += OnControlsChanged;
+            schGrid.Controls.Add(_cmbControlPreset, 1, 0);
+
+            schGrid.Controls.Add(CreateGridLabel("驾驶手刹键"), 2, 0);
+            _cmbHandbrake = CreateDockedCombo(new OptionItem[]
+            {
+                new OptionItem("rb", "Space -> RB (默认，LMB/RMB 车内射击)"),
+                new OptionItem("a", "Space -> A (车内开火改 RB)")
+            });
+            _cmbHandbrake.SelectedIndexChanged += OnControlsChanged;
+            schGrid.Controls.Add(_cmbHandbrake, 3, 0);
+
+            schGrid.Controls.Add(CreateGridLabel("步行冲刺模式"), 0, 1);
+            _cmbSprintMode = CreateDockedCombo(new OptionItem[]
+            {
+                new OptionItem("0", "按住左 Shift 持续冲刺 (按住 A)"),
+                new OptionItem("110", "左 Shift 自动连发冲刺 (110ms 脉冲)")
+            });
+            _cmbSprintMode.SelectedIndexChanged += OnControlsChanged;
+            schGrid.Controls.Add(_cmbSprintMode, 1, 1);
+
+            _chkModeAutoF = CreateDockedCheckBox("按 F 上下车自动切换步行/驾驶 (F5/F6/F7 可随时纠偏)");
+            _chkModeAutoF.CheckedChanged += OnControlsChanged;
+            schGrid.Controls.Add(_chkModeAutoF, 2, 1);
+            schGrid.SetColumnSpan(_chkModeAutoF, 2);
+
+            _chkMouseLook = CreateDockedCheckBox("启用原始鼠标视角控制 (局内按 右Alt 或 F10 释放光标)");
+            _chkMouseLook.CheckedChanged += OnControlsChanged;
+            schGrid.Controls.Add(_chkMouseLook, 0, 2);
+            schGrid.SetColumnSpan(_chkMouseLook, 2);
+
+            _chkScrollMode = CreateDockedCheckBox("启用鼠标滚轮切武器 / 开镜变焦 (Tab 与左 Alt 轮盘锁定)");
+            _chkScrollMode.CheckedChanged += OnControlsChanged;
+            schGrid.Controls.Add(_chkScrollMode, 2, 2);
+            schGrid.SetColumnSpan(_chkScrollMode, 2);
+
+            // Card 2: Mouse Curve & Steering Ramps
+            CardPanel cardFeel = CreateStackCard(stack, "鼠标视角曲线、开镜倍率与驾驶转向平滑", S(132));
+            TableLayoutPanel feelGrid = CreateCardGrid(cardFeel, 6, 3, new float[] { 104, -50, 62, 104, -50, 62 }, new int[] { 32, 32, 28 });
+
+            feelGrid.Controls.Add(CreateGridLabel("视角总灵敏度"), 0, 0);
+            _trkMouseSens = CreateDockedTrackBar(20, 300, 100, 10);
+            _trkMouseSens.Scroll += OnControlsChanged;
+            feelGrid.Controls.Add(_trkMouseSens, 1, 0);
+            _lblMouseSensVal = CreateGridValueLabel("1.00");
+            feelGrid.Controls.Add(_lblMouseSensVal, 2, 0);
+
+            feelGrid.Controls.Add(CreateGridLabel("开镜瞄准倍率"), 3, 0);
+            _trkAdsScale = CreateDockedTrackBar(20, 120, 55, 5);
+            _trkAdsScale.Scroll += OnControlsChanged;
+            feelGrid.Controls.Add(_trkAdsScale, 4, 0);
+            _lblAdsScaleVal = CreateGridValueLabel("0.55");
+            feelGrid.Controls.Add(_lblAdsScaleVal, 5, 0);
+
+            feelGrid.Controls.Add(CreateGridLabel("鼠标响应曲线"), 0, 1);
+            _trkMouseCurve = CreateDockedTrackBar(100, 220, 145, 5);
+            _trkMouseCurve.Scroll += OnControlsChanged;
+            feelGrid.Controls.Add(_trkMouseCurve, 1, 1);
+            _lblMouseCurveVal = CreateGridValueLabel("1.45");
+            feelGrid.Controls.Add(_lblMouseCurveVal, 2, 1);
+
+            feelGrid.Controls.Add(CreateGridLabel("驾驶转向平滑"), 3, 1);
+            _trkSteerRamp = CreateDockedTrackBar(0, 250, 120, 10);
+            _trkSteerRamp.Scroll += OnControlsChanged;
+            feelGrid.Controls.Add(_trkSteerRamp, 4, 1);
+            _lblSteerRampVal = CreateGridValueLabel("120ms");
+            feelGrid.Controls.Add(_lblSteerRampVal, 5, 1);
+
+            feelGrid.Controls.Add(CreateGridLabel("Y 轴灵敏比例"), 0, 2);
+            _trkSensY = CreateDockedTrackBar(40, 150, 85, 5);
+            _trkSensY.Scroll += OnControlsChanged;
+            feelGrid.Controls.Add(_trkSensY, 1, 2);
+            _lblSensYVal = CreateGridValueLabel("0.85");
+            feelGrid.Controls.Add(_lblSensYVal, 2, 2);
+
+            TableLayoutPanel chkPair = new TableLayoutPanel();
+            chkPair.Dock = DockStyle.Fill;
+            chkPair.ColumnCount = 2;
+            chkPair.RowCount = 1;
+            chkPair.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
+            chkPair.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
+            chkPair.BackColor = Color.Transparent;
+
+            _chkInvertY = CreateDockedCheckBox("反转鼠标 Y 轴");
+            _chkInvertY.CheckedChanged += OnControlsChanged;
+            chkPair.Controls.Add(_chkInvertY, 0, 0);
+
+            _chkMouseFlight = CreateDockedCheckBox("飞行模式左键鼠标操纵");
+            _chkMouseFlight.CheckedChanged += OnControlsChanged;
+            chkPair.Controls.Add(_chkMouseFlight, 1, 0);
+
+            feelGrid.Controls.Add(chkPair, 3, 2);
+            feelGrid.SetColumnSpan(chkPair, 3);
+
+            // Card 3: GTA5 Keymap Cheat Sheet & Hot-Reload Controls File
+            CardPanel cardMap = CreateStackCard(stack, "GTA5 PC 键位映射速查表 (保存即自动写入 controls.txt，游戏内 0.5 秒热生效)", S(148));
+            TableLayoutPanel mapGrid = CreateCardGrid(cardMap, 1, 2, new float[] { -100 }, new int[] { 28, 82 });
+
+            TableLayoutPanel tabRow = new TableLayoutPanel();
+            tabRow.Dock = DockStyle.Fill;
+            tabRow.ColumnCount = 5;
+            tabRow.RowCount = 1;
+            tabRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(104)));
+            tabRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(104)));
+            tabRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(104)));
+            tabRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            tabRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(156)));
+            tabRow.BackColor = Color.Transparent;
+
+            string[] cheatTitles = new string[] { "步行与战斗", "载具驾驶", "飞机与直升机" };
+            _cheatTabBtns.Clear();
+            for (int i = 0; i < cheatTitles.Length; i++)
+            {
+                int tabIdx = i;
+                Button tb = CreateDockedGhostButton(cheatTitles[i]);
+                tb.Margin = new Padding(0, S(2), S(6), S(2));
+                tb.Click += delegate { SelectCheatSheetTab(tabIdx); };
+                _cheatTabBtns.Add(tb);
+                tabRow.Controls.Add(tb, i, 0);
+            }
+
+            Button btnWriteControls = CreateDockedGhostButton("立即热写入 controls.txt");
+            btnWriteControls.Margin = new Padding(S(6), S(2), 0, S(2));
+            btnWriteControls.FlatAppearance.BorderColor = Theme.BorderActive;
+            btnWriteControls.Click += delegate
+            {
+                WriteControlsFile(true);
+                _lblFooterHint.Text = "已写入 " + Path.Combine(ConfigStore.Dir, "controls.txt") + "，游戏内 0.5 秒内自动生效。";
+                _lblFooterHint.ForeColor = Theme.StatusOk;
+            };
+            tabRow.Controls.Add(btnWriteControls, 4, 0);
+            mapGrid.Controls.Add(tabRow, 0, 0);
+
+            _txtControlsMap = new TextBox();
+            _txtControlsMap.Dock = DockStyle.Fill;
+            _txtControlsMap.Multiline = true;
+            _txtControlsMap.ReadOnly = true;
+            _txtControlsMap.ScrollBars = ScrollBars.Vertical;
+            _txtControlsMap.BackColor = Theme.BgInput;
+            _txtControlsMap.ForeColor = Color.FromArgb(203, 213, 225);
+            _txtControlsMap.BorderStyle = BorderStyle.FixedSingle;
+            _txtControlsMap.Font = Theme.FontMono;
+            _txtControlsMap.Margin = new Padding(0, S(4), 0, 0);
+            mapGrid.Controls.Add(_txtControlsMap, 0, 1);
+
+            SelectCheatSheetTab(0);
+            return page;
+        }
+
+        private void SelectCheatSheetTab(int idx)
+        {
+            _controlsCheatTab = idx;
+            for (int i = 0; i < _cheatTabBtns.Count; i++)
+            {
+                bool active = i == idx;
+                _cheatTabBtns[i].BackColor = active ? Theme.AccentSoft : Theme.BgCard;
+                _cheatTabBtns[i].FlatAppearance.BorderColor = active ? Theme.BorderActive : Theme.Border;
+            }
+            if (_txtControlsMap == null) return;
+            if (idx == 0)
+            {
+                _txtControlsMap.Text =
+                    "移动: W/A/S/D  |  慢走: Z  |  冲刺: Left Shift  |  跳跃/翻越: Space  |  潜行下蹲: Left Ctrl\r\n" +
+                    "瞄准: 鼠标右键 (自动降速)  |  开火: 鼠标左键  |  换弹/轻击: R  |  掩体: Q  |  交互: E  |  手雷: G\r\n" +
+                    "上车: F (自动切驾驶)  |  武器轮: 按住 Tab + 鼠标  |  角色轮: 长按左 Alt + 鼠标  |  特殊技能: Caps Lock\r\n" +
+                    "手机: 方向键上/鼠标中键  |  视角: V  |  互动菜单: M  |  回头: C  |  暂停/地图: Esc/P  |  释放光标: 右 Alt";
+            }
+            else if (idx == 1)
+            {
+                _txtControlsMap.Text =
+                    "油门加速: W (渐进扳机)  |  刹车/倒车: S  |  左右转向: A/D (平滑坡道防甩尾)  |  手刹: Space\r\n" +
+                    "摩托前倾/抬头: Left Shift / Left Ctrl  |  车内瞄准/射击: 鼠标右键 / 鼠标左键  |  切换车内武器: Tab/滚轮\r\n" +
+                    "喇叭: E  |  车灯/敞篷: H  |  电台轮: 按住 Q + 鼠标  |  电影视角: R  |  回头: C  |  下车: F (自动切步行)\r\n" +
+                    "模式手动纠偏热键: F5 = 强制步行  |  F6 = 强制驾驶  |  F7 = 强制飞行  |  悬浮窗实时显示当前模式";
+            }
+            else
+            {
+                _txtControlsMap.Text =
+                    "油门拉升/降低: W / S  |  左右方向舵偏航: A / D  |  俯仰/滚转: 小键盘 8/5/4/6 (或按住鼠标左键拖动)\r\n" +
+                    "机载武器开火: Space  |  切换机载武器: Tab / 滚轮  |  起落架: G  |  跳伞/离机: F  |  电影视角: R\r\n" +
+                    "镜头视角: V  |  回头看: C  |  特殊技能: Caps Lock  |  随时按 F5 切回步行 / F6 切回地面驾驶";
+            }
         }
 
         private Panel BuildAdvancedPage()
@@ -1478,26 +1776,50 @@ namespace Niege6Launcher
         private void ResetToDefaults()
         {
             _updatingUi = true;
+            _chkSubmitSplit.Checked = true;
+            _chkSubmitOverlap.Checked = false;
+            _chkGpuDetile.Checked = false;
             _chkZeroShadow.Checked = true;
             _chkUploadQueue.Checked = true;
             _chkNarrowBarriers.Checked = true;
             SelectCombo(_cmbConstMode, "local");
+            SelectCombo(_cmbAsyncQueue, "off");
             SelectCombo(_cmbAdaptiveMips, "auto");
             SelectCombo(_cmbPipelineWait, "120");
             SelectCombo(_cmbBuild, "release");
+            _chkIsolatedPso.Checked = false;
+            _chkSlotRemap.Checked = false;
             _chkNoPrepare.Checked = false;
             _chkSkipPreflight.Checked = false;
             _chkFixWaterBlocks.Checked = true;
             _trkAmbient.Value = 80;
             _trkAmbientAir.Value = 50;
             _chkAmbientSpecular.Checked = true;
+            _chkAmbientGtao.Checked = true;
             _chkBvhMiss.Checked = true;
             _chkNanScrub.Checked = true;
+            _chkDxrShadows.Checked = false;
+            _chkCompactPageDir.Checked = false;
+            // GTA5 controls defaults
+            SelectCombo(_cmbControlPreset, "gta5");
+            SelectCombo(_cmbHandbrake, "rb");
+            SelectCombo(_cmbSprintMode, "0");
+            _chkModeAutoF.Checked = true;
+            _chkMouseLook.Checked = true;
+            _chkScrollMode.Checked = true;
+            _chkInvertY.Checked = false;
+            _chkMouseFlight.Checked = true;
+            _trkMouseSens.Value = 100;
+            _trkAdsScale.Value = 55;
+            _trkMouseCurve.Value = 145;
+            _trkSteerRamp.Value = 120;
+            _trkSensY.Value = 85;
             _chkMonitor.Checked = true;
             _txtExtraEnv.Text = "";
             _updatingUi = false;
             ApplyPreset("balanced");
-            _lblFooterHint.Text = "已恢复全部默认推荐配置。";
+            WriteControlsFile(false);
+            _lblFooterHint.Text = "已恢复全部默认推荐配置与 GTA5 键鼠预设。";
             _lblFooterHint.ForeColor = Theme.StatusOk;
         }
 
@@ -1531,13 +1853,19 @@ namespace Niege6Launcher
             _chkDisableMotionBlur.Checked = _store.GetBool("disable_motion_blur", true);
             _chkDisableRtShadows.Checked = _store.GetBool("disable_rt_shadows", true);
 
+            _chkSubmitSplit.Checked = _store.GetBool("submit_split", true);
+            _chkSubmitOverlap.Checked = _store.GetBool("submit_overlap", false);
+            _chkGpuDetile.Checked = _store.GetBool("gpu_detile", false);
             _chkZeroShadow.Checked = _store.GetBool("zero_shadow", true);
             _chkUploadQueue.Checked = _store.GetBool("upload_queue", true);
             _chkNarrowBarriers.Checked = _store.GetBool("narrow_barriers", true);
             SelectCombo(_cmbConstMode, _store.Get("const_mode", "local"));
+            SelectCombo(_cmbAsyncQueue, _store.Get("async_queue", "off"));
             SelectCombo(_cmbAdaptiveMips, _store.Get("adaptive_mips", "auto"));
             SelectCombo(_cmbPipelineWait, _store.Get("pipeline_wait", "120"));
             SelectCombo(_cmbBuild, _store.Get("build", "release"));
+            _chkIsolatedPso.Checked = _store.GetBool("isolated_pso", false);
+            _chkSlotRemap.Checked = _store.GetBool("slot_remap", false);
             _chkNoPrepare.Checked = _store.GetBool("no_prepare", false);
             _chkSkipPreflight.Checked = _store.GetBool("skip_preflight", false);
 
@@ -1545,8 +1873,25 @@ namespace Niege6Launcher
             _trkAmbient.Value = Clamp(_store.GetInt("ambient", 80), _trkAmbient.Minimum, _trkAmbient.Maximum);
             _trkAmbientAir.Value = Clamp(_store.GetInt("ambient_air", 50), _trkAmbientAir.Minimum, _trkAmbientAir.Maximum);
             _chkAmbientSpecular.Checked = _store.GetBool("ambient_specular", true);
+            _chkAmbientGtao.Checked = _store.GetBool("ambient_gtao", true);
             _chkBvhMiss.Checked = _store.GetBool("bvh_miss", true);
             _chkNanScrub.Checked = _store.GetBool("nan_scrub", true);
+            _chkDxrShadows.Checked = _store.GetBool("dxr_shadows", false);
+            _chkCompactPageDir.Checked = _store.GetBool("compact_page_dir", false);
+
+            SelectCombo(_cmbControlPreset, _store.Get("ctrl_preset", "gta5"));
+            SelectCombo(_cmbHandbrake, _store.Get("ctrl_handbrake", "rb"));
+            SelectCombo(_cmbSprintMode, _store.Get("ctrl_sprint_turbo", "0"));
+            _chkModeAutoF.Checked = _store.GetBool("ctrl_mode_auto_f", true);
+            _chkMouseLook.Checked = _store.GetBool("ctrl_mouse_look", true);
+            _chkScrollMode.Checked = _store.GetBool("ctrl_scroll_mode", true);
+            _chkInvertY.Checked = _store.GetBool("ctrl_invert_y", false);
+            _chkMouseFlight.Checked = _store.GetBool("ctrl_mouse_flight", true);
+            _trkMouseSens.Value = Clamp(_store.GetInt("ctrl_mouse_sens", 100), _trkMouseSens.Minimum, _trkMouseSens.Maximum);
+            _trkAdsScale.Value = Clamp(_store.GetInt("ctrl_ads_scale", 55), _trkAdsScale.Minimum, _trkAdsScale.Maximum);
+            _trkMouseCurve.Value = Clamp(_store.GetInt("ctrl_mouse_curve", 145), _trkMouseCurve.Minimum, _trkMouseCurve.Maximum);
+            _trkSteerRamp.Value = Clamp(_store.GetInt("ctrl_steer_ramp", 120), _trkSteerRamp.Minimum, _trkSteerRamp.Maximum);
+            _trkSensY.Value = Clamp(_store.GetInt("ctrl_sens_y", 85), _trkSensY.Minimum, _trkSensY.Maximum);
 
             _chkMonitor.Checked = _store.GetBool("monitor", true);
             _txtExtraEnv.Text = _store.Get("extra_env", "");
@@ -1575,13 +1920,19 @@ namespace Niege6Launcher
             _store.SetBool("disable_motion_blur", _chkDisableMotionBlur.Checked);
             _store.SetBool("disable_rt_shadows", _chkDisableRtShadows.Checked);
 
+            _store.SetBool("submit_split", _chkSubmitSplit.Checked);
+            _store.SetBool("submit_overlap", _chkSubmitOverlap.Checked);
+            _store.SetBool("gpu_detile", _chkGpuDetile.Checked);
             _store.SetBool("zero_shadow", _chkZeroShadow.Checked);
             _store.SetBool("upload_queue", _chkUploadQueue.Checked);
             _store.SetBool("narrow_barriers", _chkNarrowBarriers.Checked);
             _store.Set("const_mode", SelectedValue(_cmbConstMode));
+            _store.Set("async_queue", SelectedValue(_cmbAsyncQueue));
             _store.Set("adaptive_mips", SelectedValue(_cmbAdaptiveMips));
             _store.Set("pipeline_wait", SelectedValue(_cmbPipelineWait));
             _store.Set("build", SelectedValue(_cmbBuild));
+            _store.SetBool("isolated_pso", _chkIsolatedPso.Checked);
+            _store.SetBool("slot_remap", _chkSlotRemap.Checked);
             _store.SetBool("no_prepare", _chkNoPrepare.Checked);
             _store.SetBool("skip_preflight", _chkSkipPreflight.Checked);
 
@@ -1589,12 +1940,63 @@ namespace Niege6Launcher
             _store.Set("ambient", _trkAmbient.Value.ToString(CultureInfo.InvariantCulture));
             _store.Set("ambient_air", _trkAmbientAir.Value.ToString(CultureInfo.InvariantCulture));
             _store.SetBool("ambient_specular", _chkAmbientSpecular.Checked);
+            _store.SetBool("ambient_gtao", _chkAmbientGtao.Checked);
             _store.SetBool("bvh_miss", _chkBvhMiss.Checked);
             _store.SetBool("nan_scrub", _chkNanScrub.Checked);
+            _store.SetBool("dxr_shadows", _chkDxrShadows.Checked);
+            _store.SetBool("compact_page_dir", _chkCompactPageDir.Checked);
+
+            _store.Set("ctrl_preset", SelectedValue(_cmbControlPreset));
+            _store.Set("ctrl_handbrake", SelectedValue(_cmbHandbrake));
+            _store.Set("ctrl_sprint_turbo", SelectedValue(_cmbSprintMode));
+            _store.SetBool("ctrl_mode_auto_f", _chkModeAutoF.Checked);
+            _store.SetBool("ctrl_mouse_look", _chkMouseLook.Checked);
+            _store.SetBool("ctrl_scroll_mode", _chkScrollMode.Checked);
+            _store.SetBool("ctrl_invert_y", _chkInvertY.Checked);
+            _store.SetBool("ctrl_mouse_flight", _chkMouseFlight.Checked);
+            _store.Set("ctrl_mouse_sens", _trkMouseSens.Value.ToString(CultureInfo.InvariantCulture));
+            _store.Set("ctrl_ads_scale", _trkAdsScale.Value.ToString(CultureInfo.InvariantCulture));
+            _store.Set("ctrl_mouse_curve", _trkMouseCurve.Value.ToString(CultureInfo.InvariantCulture));
+            _store.Set("ctrl_steer_ramp", _trkSteerRamp.Value.ToString(CultureInfo.InvariantCulture));
+            _store.Set("ctrl_sens_y", _trkSensY.Value.ToString(CultureInfo.InvariantCulture));
 
             _store.SetBool("monitor", _chkMonitor.Checked);
             _store.Set("extra_env", _txtExtraEnv.Text);
             _store.Save();
+        }
+
+        private void WriteControlsFile(bool force)
+        {
+            if (_readOnlyStore && !force) return;
+            try
+            {
+                Directory.CreateDirectory(ConfigStore.Dir);
+                string path = Path.Combine(ConfigStore.Dir, "controls.txt");
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("# Generated by Niege6Launcher (hot-reloaded by gameinput.rs every 500 ms)");
+                sb.AppendLine("preset " + SelectedValue(_cmbControlPreset));
+                sb.AppendLine("mouse " + (_chkMouseLook.Checked ? "1" : "0"));
+                sb.AppendLine("invert_y " + (_chkInvertY.Checked ? "1" : "0"));
+                sb.AppendLine("sensitivity " + (_trkMouseSens.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture));
+                sb.AppendLine("sens_y " + (_trkSensY.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture));
+                sb.AppendLine("ads_scale " + (_trkAdsScale.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture));
+                sb.AppendLine("mouse_curve " + (_trkMouseCurve.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture));
+                sb.AppendLine("mode_auto_f " + (_chkModeAutoF.Checked ? "1" : "0"));
+                sb.AppendLine("handbrake " + SelectedValue(_cmbHandbrake));
+                sb.AppendLine("sprint_turbo_ms " + SelectedValue(_cmbSprintMode));
+                sb.AppendLine("steer_ramp_ms " + _trkSteerRamp.Value.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("scroll_mode " + (_chkScrollMode.Checked ? "1" : "0"));
+                sb.AppendLine("mouse_flight " + (_chkMouseFlight.Checked ? "1" : "0"));
+                File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private void OnControlsChanged(object sender, EventArgs e)
+        {
+            if (_updatingUi) return;
+            OnSettingChanged(sender, e);
+            WriteControlsFile(false);
         }
 
         private void OnUserManualChanged(object sender, EventArgs e)
@@ -1650,6 +2052,25 @@ namespace Niege6Launcher
             _lblGrassVal.Text = (_trkGrass.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
             _lblAmbientVal.Text = (_trkAmbient.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
             _lblAmbientAirVal.Text = (_trkAmbientAir.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
+
+            bool gta5On = SelectedValue(_cmbControlPreset) == "gta5";
+            _cmbHandbrake.Enabled = gta5On;
+            _cmbSprintMode.Enabled = gta5On;
+            _chkModeAutoF.Enabled = gta5On;
+            _chkScrollMode.Enabled = gta5On;
+            _chkMouseFlight.Enabled = gta5On;
+            _trkAdsScale.Enabled = gta5On && _chkMouseLook.Checked;
+            _trkMouseCurve.Enabled = gta5On && _chkMouseLook.Checked;
+            _trkSteerRamp.Enabled = gta5On;
+            _trkSensY.Enabled = gta5On && _chkMouseLook.Checked;
+            _trkMouseSens.Enabled = _chkMouseLook.Checked;
+            _chkInvertY.Enabled = _chkMouseLook.Checked;
+
+            _lblMouseSensVal.Text = (_trkMouseSens.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
+            _lblAdsScaleVal.Text = (_trkAdsScale.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
+            _lblMouseCurveVal.Text = (_trkMouseCurve.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
+            _lblSteerRampVal.Text = _trkSteerRamp.Value.ToString(CultureInfo.InvariantCulture) + "ms";
+            _lblSensYVal.Text = (_trkSensY.Value / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
         }
 
         private void RefreshEnvironmentStatus()
@@ -1732,6 +2153,21 @@ namespace Niege6Launcher
             {
                 sb.Append(" -StreamlineDir ").Append(PsQuote(slDir));
             }
+
+            if (!_chkSubmitSplit.Checked) sb.Append(" -NoSubmitSplit");
+            if (_chkSubmitOverlap.Checked) sb.Append(" -SubmitOverlap");
+            if (_chkGpuDetile.Checked) sb.Append(" -GpuDetile");
+            string asyncQ = SelectedValue(_cmbAsyncQueue);
+            if (!string.IsNullOrEmpty(asyncQ) && asyncQ != "off") sb.Append(" -AsyncQueue ").Append(PsQuote(asyncQ));
+            if (_chkCompactPageDir.Checked) sb.Append(" -CompactPageDir -BvhFastMath");
+            if (_chkDxrShadows.Checked) sb.Append(" -DxrShadows");
+            if (_chkSlotRemap.Checked) sb.Append(" -SlotRemap");
+            if (_chkIsolatedPso.Checked) sb.Append(" -IsolatedPso");
+            if (!_chkAmbientGtao.Checked) sb.Append(" -NoAmbientGtao");
+
+            string ctrlPreset = SelectedValue(_cmbControlPreset);
+            sb.Append(" -ControlPreset ").Append(PsQuote(ctrlPreset));
+            sb.Append(" -ControlsFile ").Append(PsQuote(Path.Combine(ConfigStore.Dir, "controls.txt")));
 
             if (!_chkZeroShadow.Checked) sb.Append(" -NoZeroShadow");
             if (_chkZeroShadow.Checked && SelectedValue(_cmbConstMode) == "port") sb.Append(" -PortConstants");
@@ -1821,6 +2257,7 @@ namespace Niege6Launcher
         private void LaunchGame(bool prepareOnly)
         {
             SaveToStore();
+            WriteControlsFile(false);
 
             string gameDir = _txtGameDir.Text.Trim();
             if (string.IsNullOrEmpty(gameDir) || (!Directory.Exists(gameDir) && !File.Exists(gameDir)))
@@ -1969,7 +2406,7 @@ namespace Niege6Launcher
         public void CapturePagesForVerification(string outDir)
         {
             Directory.CreateDirectory(outDir);
-            string[] names = new string[] { "page1_graphics.png", "page2_performance.png", "page3_visual.png", "page4_advanced.png" };
+            string[] names = new string[] { "page1_graphics.png", "page2_performance.png", "page3_visual.png", "page4_controls.png", "page5_advanced.png" };
             for (int i = 0; i < _pages.Count && i < names.Length; i++)
             {
                 SwitchPage(i);

@@ -93,8 +93,9 @@ enum Command {
         /// Warm the run's shader cache: a file of shader hashes (the 16
         /// hex digits a run's log names a shader by, anywhere in a line);
         /// the containers with those hashes are translated into the
-        /// cache and nothing else is done. Set `VICTORY_HOST_WAVE` and
-        /// `VICTORY_VIEW_LIMIT` to what the run's log says of the host.
+        /// cache and nothing else is done. Set `VICTORY_HOST_MAX_WAVE`
+        /// (or legacy `VICTORY_HOST_WAVE`) and `VICTORY_VIEW_LIMIT` to
+        /// what the run's log says of the host.
         #[arg(long)]
         warm: Option<PathBuf>,
     },
@@ -125,9 +126,23 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Serialize validated `early-pipelines.txt` pipelines into
+        /// `host-pipelines.bin` after warming (enabled by default unless
+        /// `VICTORY_WARM_LIBRARY=0` or `--no-library`).
+        #[arg(long)]
+        build_library: bool,
+        /// Skip building `host-pipelines.bin` after warming.
+        #[arg(long)]
+        no_library: bool,
+        /// Persistent stdin/stdout isolated PSO compilation worker loop.
+        #[arg(long, hide = true)]
+        worker: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (Internal: single-process sequential pass that serializes `host-pipelines.bin`.)
+        #[arg(long, hide = true)]
+        library_only: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -229,11 +244,15 @@ fn main() -> Result<()> {
             warm,
         } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.trim().parse().ok()) {
                 victory_shader::emit::set_view_heap_limit(n);
             }
-            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+            // `VICTORY_HOST_MAX_WAVE=32` (preferred, matching `translate.rs`) or legacy
+            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most that wide.
+            if let Some(n) = host_wave_override(
+                std::env::var("VICTORY_HOST_MAX_WAVE").ok().as_deref(),
+                std::env::var("VICTORY_HOST_WAVE").ok().as_deref(),
+            ) {
                 victory_shader::emit::set_host_max_wave(n);
             }
             if let Some(file) = warm {
@@ -243,7 +262,27 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm {
+            jobs,
+            limit,
+            again,
+            used,
+            build_library,
+            no_library,
+            worker,
+            these,
+            library_only,
+        } => warm::run(warm::Options {
+            jobs,
+            limit,
+            again,
+            used,
+            build_library,
+            no_library,
+            worker,
+            these,
+            library_only,
+        }),
         Command::Run {
             exe,
             unimplemented,
@@ -360,3 +399,24 @@ fn load_mods() {
 
 #[cfg(not(windows))]
 fn load_mods() {}
+
+/// Resolves the host max wave override, preferring `VICTORY_HOST_MAX_WAVE`
+/// (consistent with `translate.rs`) and falling back to legacy `VICTORY_HOST_WAVE`.
+fn host_wave_override(max_wave: Option<&str>, legacy_wave: Option<&str>) -> Option<u32> {
+    let parse = |value: Option<&str>| value.and_then(|v| v.trim().parse::<u32>().ok());
+    parse(max_wave).or_else(|| parse(legacy_wave))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_wave_override;
+
+    #[test]
+    fn host_wave_override_prefers_max_wave_and_falls_back_to_legacy() {
+        assert_eq!(host_wave_override(Some("32"), Some("64")), Some(32));
+        assert_eq!(host_wave_override(Some(" 32 "), None), Some(32));
+        assert_eq!(host_wave_override(None, Some("32")), Some(32));
+        assert_eq!(host_wave_override(Some("invalid"), Some("64")), Some(64));
+        assert_eq!(host_wave_override(None, None), None);
+    }
+}

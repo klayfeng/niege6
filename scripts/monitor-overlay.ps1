@@ -1,4 +1,4 @@
-# Transparent click-through real-time telemetry overlay & post-game diagnostic reporter for foxhound / VIctory.
+﻿# Transparent click-through real-time telemetry overlay & post-game diagnostic reporter for foxhound / VIctory.
 # Features:
 #   - Single-instance mutex (never launches duplicate overlays or double-writes reports).
 #   - Borderless, always-on-top, click-through (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE) HUD
@@ -897,6 +897,26 @@ $timer.Add_Tick({
     }
 
     Tail-VictoryLog
+
+    # Show current GTA5 keyboard/mouse control mode from gameinput.rs (OnFoot / Driving / Flying)
+    $modeBadge = ''
+    try {
+        $modeFile = Join-Path $env:LOCALAPPDATA 'victory\input-mode.txt'
+        if (Test-Path -LiteralPath $modeFile) {
+            $rawMode = ([IO.File]::ReadAllText($modeFile)).Trim()
+            if ($rawMode) {
+                $parts = $rawMode -split '\|'
+                $modeCn = switch ($parts[0]) {
+                    'Driving' { 'Driving(F6)' }
+                    'Flying'  { 'Flying(F7)' }
+                    default   { 'OnFoot(F5)' }
+                }
+                $curTag = if ($parts.Count -ge 2 -and $parts[1] -eq 'free') { ' [CursorFree]' } else { '' }
+                $modeBadge = " | Input:$modeCn$curTag"
+            }
+        }
+    } catch { }
+    $lblHeader.Text = "FOXHOUND | F8:Mark F9:Stop$modeBadge"
 
     $lblMetrics.Text = $state.LatestStatus
     $totalIssues = 0

@@ -14,7 +14,7 @@
 //! models are Microsoft's, from its MIT-licensed rANS reference decoder
 //! (silicon-rans; see `THIRD_PARTY_NOTICES.md`).
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -23,22 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// the dictionaries matter to a title's textures.
 static REFERENCES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-thread_local! {
-    /// This thread's counts in the decode running on it.
-    static COUNTED: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
-}
-
 /// The references counted since the last call: `[none, history, dictionary]`.
 pub fn take_references() -> [u64; 3] {
     REFERENCES.each_ref().map(|r| r.swap(0, Relaxed))
-}
-
-fn count_reference(kind: usize) {
-    COUNTED.with(|c| {
-        let mut v = c.get();
-        v[kind] += 1;
-        c.set(v);
-    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +42,10 @@ impl std::error::Error for Error {}
 const MODELS: usize = 128;
 const BUCKETS: usize = 9;
 const HISTORY: usize = 256;
+const _: () = assert!(HISTORY.is_power_of_two());
 const DICTIONARY: usize = 255;
+/// Maximum retained capacity for a thread's reusable `records` scratch buffer (16 MiB).
+const MAX_RETAINED_RECORDS: usize = 16 << 20;
 /// rANS: decode while the state is above this, read while below.
 const LOW: u32 = 1 << 24;
 /// Input bytes per schedule round.
@@ -278,12 +268,50 @@ impl Tables {
     }
 }
 
+const BC1_WIDTHS: [u8; 12] = [7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
+const BC3_WIDTHS: [u8; 12] = [3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7];
+const BC4_WIDTHS: [u8; 12] = [7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5];
+const BC5_WIDTHS: [u8; 12] = [3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5];
+const BC6_WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4];
+const BC7_WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+
+/// Per-thread reusable scratch buffers for [`decode_counted`], eliminating heap
+/// allocation and zero-fill overhead for `records` and `history` on every decode.
+struct Scratch {
+    records: Vec<u8>,
+    plain: Vec<Plain>,
+    bc6: Vec<(Bc6Ep, Bc6Ix)>,
+    bc7: Vec<(Bc7Ep, Bc7Ix)>,
+}
+
+impl Scratch {
+    const fn new() -> Self {
+        Self {
+            records: Vec::new(),
+            plain: Vec::new(),
+            bc6: Vec::new(),
+            bc7: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = const { RefCell::new(Scratch::new()) };
+}
+
+#[inline]
+fn ensure_history<T: Default + Clone>(history: &mut Vec<T>) {
+    if history.len() < HISTORY {
+        history.resize(HISTORY, T::default());
+    }
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    let result = decode_counted(bc, src, dst, tables);
-    let counted = COUNTED.with(|c| c.replace([0; 3]));
+    let mut counted = [0u64; 3];
+    let result = decode_counted(bc, src, dst, tables, &mut counted);
     for (total, n) in REFERENCES.iter().zip(counted) {
         if n != 0 {
             total.fetch_add(n, Relaxed);
@@ -292,42 +320,210 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     result
 }
 
-fn decode_counted(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    let block = match bc {
-        1 | 4 => 8,
-        3 | 5 | 6 | 7 => 16,
+fn decode_counted(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    counted: &mut [u64; 3],
+) -> Result<(), Error> {
+    let (block, stride) = match bc {
+        1 | 4 => (8, 12),
+        3 | 5 => (16, 24),
+        6 | 7 => (16, 32),
         _ => return Err(Error("unsupported BC format")),
     };
     if dst.is_empty() || !dst.len().is_multiple_of(block) {
         return Err(Error("destination is not a whole number of blocks"));
     }
     let blocks = dst.len() / block;
-    let (widths, per): (&[u8], usize) = match bc {
-        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
-        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
-        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
-        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
-        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
-        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
-    };
-    let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
-    let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
-    let t = tables;
-    match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
-    }
+    let needed = blocks * stride;
+    SCRATCH.with_borrow_mut(|scratch| {
+        if scratch.records.len() < needed {
+            scratch.records.resize(needed, 0);
+        }
+        let result = {
+            let records_buf = &mut scratch.records[..needed];
+            let lanes_res = match bc {
+                1 => lanes_const::<12, 1>(
+                    tables,
+                    BC1_WIDTHS,
+                    blocks,
+                    SliceSource::new(src),
+                    records_buf,
+                ),
+                3 => lanes_const::<12, 2>(
+                    tables,
+                    BC3_WIDTHS,
+                    blocks,
+                    SliceSource::new(src),
+                    records_buf,
+                ),
+                4 => lanes_const::<12, 1>(
+                    tables,
+                    BC4_WIDTHS,
+                    blocks,
+                    SliceSource::new(src),
+                    records_buf,
+                ),
+                5 => lanes_const::<12, 2>(
+                    tables,
+                    BC5_WIDTHS,
+                    blocks,
+                    SliceSource::new(src),
+                    records_buf,
+                ),
+                6 => lanes_const::<16, 2>(
+                    tables,
+                    BC6_WIDTHS,
+                    blocks,
+                    SliceSource::new(src),
+                    records_buf,
+                ),
+                _ => lanes_const::<16, 2>(
+                    tables,
+                    BC7_WIDTHS,
+                    blocks,
+                    SliceSource::new(src),
+                    records_buf,
+                ),
+            };
+            match lanes_res {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    let records = scratch.records[..needed].chunks_exact(stride);
+                    let out = dst.chunks_exact_mut(block);
+                    let t = tables;
+                    match bc {
+                        1 => {
+                            ensure_history(&mut scratch.plain);
+                            let fmt = PlainFormat {
+                                dictionary: &t.bc1,
+                                widths: &BC1,
+                                pack: bc1_pack,
+                            };
+                            plain(
+                                records,
+                                out,
+                                &mut scratch.plain,
+                                &fmt,
+                                |s| bc1_residual(t, s),
+                                counted,
+                            )
+                        }
+                        3 => {
+                            ensure_history(&mut scratch.plain);
+                            let fmt = PlainFormat {
+                                dictionary: &t.bc3,
+                                widths: &BC3,
+                                pack: bc3_pack,
+                            };
+                            plain(
+                                records,
+                                out,
+                                &mut scratch.plain,
+                                &fmt,
+                                |s| bc3_residual(t, s),
+                                counted,
+                            )
+                        }
+                        4 => {
+                            ensure_history(&mut scratch.plain);
+                            let fmt = PlainFormat {
+                                dictionary: &t.bc4,
+                                widths: &BC4,
+                                pack: bc4_pack,
+                            };
+                            plain(
+                                records,
+                                out,
+                                &mut scratch.plain,
+                                &fmt,
+                                |s| bc4_residual(t, s),
+                                counted,
+                            )
+                        }
+                        5 => {
+                            ensure_history(&mut scratch.plain);
+                            let fmt = PlainFormat {
+                                dictionary: &t.bc5,
+                                widths: &BC5,
+                                pack: bc5_pack,
+                            };
+                            plain(
+                                records,
+                                out,
+                                &mut scratch.plain,
+                                &fmt,
+                                |s| bc5_residual(t, s),
+                                counted,
+                            )
+                        }
+                        6 => {
+                            ensure_history(&mut scratch.bc6);
+                            bc6(records, out, &mut scratch.bc6, &t.bc6, counted)
+                        }
+                        _ => {
+                            ensure_history(&mut scratch.bc7);
+                            bc7(records, out, &mut scratch.bc7, t, counted)
+                        }
+                    }
+                }
+            }
+        };
+        if scratch.records.capacity() > MAX_RETAINED_RECORDS {
+            scratch.records.clear();
+            scratch.records.shrink_to_fit();
+        }
+        result
+    })
 }
 
 // Lanes.
+
+/// Byte input stream without `Option` overhead: `0` means EOF, `0x100 | byte` means a byte.
+trait ByteSource {
+    fn next_byte(&mut self, lane: usize) -> u16;
+}
+
+struct SliceSource<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SliceSource<'a> {
+    #[inline(always)]
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+}
+
+impl ByteSource for SliceSource<'_> {
+    #[inline(always)]
+    fn next_byte(&mut self, _lane: usize) -> u16 {
+        if self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            0x100 | u16::from(b)
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+struct FnSource<F>(F);
+
+#[cfg(test)]
+impl<F: FnMut(usize) -> Option<u8>> ByteSource for FnSource<F> {
+    #[inline(always)]
+    fn next_byte(&mut self, lane: usize) -> u16 {
+        match (self.0)(lane) {
+            Some(b) => 0x100 | u16::from(b),
+            None => 0,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Lane {
@@ -339,94 +535,110 @@ struct Lane {
     reset: bool,
     model: u8,
     need: bool,
-    latch: Option<u8>,
-    out: Option<u8>,
+    /// `0` = empty, `0x100 | byte` = latched input byte.
+    latch: u16,
+    /// `0` = empty, `0x100 | sym` = decoded output symbol.
+    out: u16,
     stalled: bool,
     x: u32,
     left: u32,
 }
 
 impl Lane {
+    #[cfg(test)]
+    fn out_opt(&self) -> Option<u8> {
+        (self.out != 0).then_some(self.out as u8)
+    }
+
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
-        if self.phase != 3 {
-            let Some(b) = self.latch.take() else {
-                return Ok(());
-            };
-            self.need = true;
-            match self.phase {
-                0 => {
-                    // The top two bits shrink the alphabet; width >= 3.
-                    let group = self.width - (b >> 6);
-                    self.model = group * 16 + (b & 15);
-                    self.reset = b & 0x10 != 0;
-                    self.long = b & 0x20 != 0;
-                    self.left = 0;
-                    self.phase = 1;
-                }
-                1 if self.long => {
-                    self.left = b.into();
-                    self.phase = 2;
-                }
-                1 => {
-                    self.left = u32::from(b) + 1;
-                    self.phase = 3;
-                }
-                _ => {
-                    self.left = (u32::from(b) << 8 | self.left) + 257;
-                    self.phase = 3;
-                }
+    #[inline(always)]
+    fn step(&mut self, t: &Tables) {
+        if self.phase == 3 {
+            let mut x = self.x;
+            if x < LOW && self.latch != 0 {
+                let b = self.latch as u8;
+                self.latch = 0;
+                self.left = self.left.wrapping_sub(1);
+                x = (x << 8) | u32::from(b);
             }
-            return Ok(());
-        }
-        let mut x = self.x;
-        if x < LOW
-            && let Some(b) = self.latch.take()
-        {
-            self.left = self.left.wrapping_sub(1);
-            x = x << 8 | u32::from(b);
-        }
-        self.need = self.left != 0 && self.latch.is_none();
-        if x > LOW {
-            let freq = &t.freq[usize::from(self.model)];
-            let start = &t.start[usize::from(self.model)];
-            let slot = x & 0xffff;
-            // The bucket: starts are ascending, and 65536 past the model's last.
-            let b = bucket_of(t, self.model, slot);
-            // Bucket 0 holds symbol 0, which owns slots 1 .. f[0] - 1 (slot 0
-            // is never used). Bucket b > 0 holds 2^(b-1) symbols of frequency
-            // f[b] from start[b] on; offset and frequency are below 2^16, where
-            // the reciprocal divides exactly.
-            let (sym, f, rem) = if b == 0 {
-                (0, freq[0] - 1, slot.wrapping_sub(1))
+            self.need = self.left != 0 && self.latch == 0;
+            if x > LOW {
+                let m = usize::from(self.model);
+                let freq = &t.freq[m];
+                let start = &t.start[m];
+                let slot = x & 0xffff;
+                // The bucket: starts are ascending, and 65536 past the model's last.
+                let b = bucket_of(t, self.model, slot);
+                // Bucket 0 holds symbol 0, which owns slots 1 .. f[0] - 1 (slot 0
+                // is never used). Bucket b > 0 holds 2^(b-1) symbols of frequency
+                // f[b] from start[b] on; offset and frequency are below 2^16, where
+                // the reciprocal divides exactly.
+                let (sym, f, rem) = if b == 0 {
+                    (0u32, freq[0] - 1, slot.wrapping_sub(1))
+                } else {
+                    let offset = slot - start[b];
+                    let q = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
+                    ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
+                };
+                self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
+                self.out = 0x100 | (sym & 0xff) as u16;
+            } else if self.left != 0 {
+                // At exactly 2^24 the lane neither reads nor decodes again; only a
+                // lane that has delivered its symbols may end up there.
+                self.x = x;
             } else {
-                let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
-                ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
-            };
-            self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
-            self.out = Some(sym as u8);
-        } else if self.left != 0 {
-            // At exactly 2^24 the lane neither reads nor decodes again; only a
-            // lane that has delivered its symbols may end up there.
-            self.x = x;
-        } else {
-            // The fragment ends; a byte read in this step does not reach the carried state.
-            self.phase = 0;
-            self.need = self.latch.is_none();
-            if self.reset {
-                self.x = 0;
+                // The fragment ends; a byte read in this step does not reach the carried state.
+                self.phase = 0;
+                self.need = self.latch == 0;
+                if self.reset {
+                    self.x = 0;
+                }
+            }
+            return;
+        }
+        self.step_header();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_header(&mut self) {
+        if self.latch == 0 {
+            return;
+        }
+        let b = self.latch as u8;
+        self.latch = 0;
+        self.need = true;
+        match self.phase {
+            0 => {
+                // The top two bits shrink the alphabet; width >= 3.
+                let group = self.width - (b >> 6);
+                self.model = group * 16 + (b & 15);
+                self.reset = b & 0x10 != 0;
+                self.long = b & 0x20 != 0;
+                self.left = 0;
+                self.phase = 1;
+            }
+            1 if self.long => {
+                self.left = u32::from(b);
+                self.phase = 2;
+            }
+            1 => {
+                self.left = u32::from(b) + 1;
+                self.phase = 3;
+            }
+            _ => {
+                self.left = ((u32::from(b) << 8) | self.left) + 257;
+                self.phase = 3;
             }
         }
-        Ok(())
     }
 }
 
 /// The bucket holding `slot` (below 65536): the last whose start is at or
 /// below it. The window table gives the bucket of the window's first slot;
 /// later buckets that start inside the window are stepped over.
-#[inline]
+#[inline(always)]
 fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     let start = &t.start[usize::from(model)];
     let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
@@ -436,61 +648,64 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     b
 }
 
-/// Decodes `per` symbols per block on every lane into `records` (one record
-/// of `widths.len() * per` symbols per block), taking input from `fetch`
-/// (given the lane that takes the byte) in the order of the schedule: each
-/// round the lanes step in order and take at most 8 bytes between them.
-// shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
-// on one core); if texture streaming needs more, run the schedule only to
-// split the input per lane and decode the lanes apart.
-fn lanes(
+/// Compile-time specialized lane decoder for `LANES` (12 or 16) and `PER` (1 or 2).
+/// Eliminates inner-loop bounds checks and `Option` wrappers while keeping exact
+/// schedule equivalence with the reference lane stepper.
+fn lanes_const<const LANES: usize, const PER: usize>(
     t: &Tables,
-    widths: &[u8],
-    per: usize,
+    widths: [u8; LANES],
     blocks: usize,
-    mut fetch: impl FnMut(usize) -> Option<u8>,
+    mut src: impl ByteSource,
     records: &mut [u8],
 ) -> Result<(), Error> {
-    let mut lanes = [Lane::default(); 16];
-    let lanes = &mut lanes[..widths.len()];
-    for (lane, &width) in lanes.iter_mut().zip(widths) {
-        lane.width = width;
-        lane.need = true;
+    let stride = LANES * PER;
+    let total_symbols = blocks * PER;
+    if records.len() < blocks * stride {
+        return Err(Error("records buffer too small"));
     }
-    let stride = widths.len() * per;
-    let full = (1u32 << widths.len()) - 1;
-    let (mut pos, mut done, mut idle) = (0, 0u32, 0);
-    // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
-    let mut at = 0;
-    while pos < blocks * per {
-        let (mut taken, mut moved) = (0, false);
-        for (j, lane) in lanes.iter_mut().enumerate() {
-            let bit = 1 << j;
+    let mut lanes = [Lane::default(); LANES];
+    for j in 0..LANES {
+        lanes[j].width = widths[j];
+        lanes[j].need = true;
+    }
+    let full: u32 = (1u32 << LANES) - 1;
+    let (mut pos, mut done, mut idle) = (0usize, 0u32, 0u32);
+    // Where symbol `pos` of lane 0 goes; lane j's is `PER * j` further on.
+    let mut at = 0usize;
+    while pos < total_symbols {
+        let mut taken = 0usize;
+        let mut moved = false;
+        // Exact window for this round across all `LANES`, eliminating per-lane bounds checks.
+        let row = &mut records[at..at + (LANES - 1) * PER + 1];
+        for j in 0..LANES {
+            let lane = &mut lanes[j];
+            let bit = 1u32 << j;
             let before = taken;
             if !lane.stalled {
-                lane.step(t)?;
+                lane.step(t);
             }
-            let waiting = lane.out.is_some() && done & bit != 0;
+            let has_out = lane.out != 0;
+            let waiting = has_out && (done & bit) != 0;
             if lane.need && !waiting && taken < ROUND_BYTES {
                 // Past the end nothing arrives; in a valid stream only finished lanes ask there.
-                if let Some(b) = fetch(j) {
-                    lane.latch = Some(b);
+                let b = src.next_byte(j);
+                if b != 0 {
+                    lane.latch = b;
                     taken += 1;
                 }
             }
             lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
-            if !lane.stalled
-                && let Some(sym) = lane.out.take()
-            {
-                records[at + j * per] = sym;
+            if !lane.stalled && has_out {
+                row[j * PER] = lane.out as u8;
+                lane.out = 0;
                 done |= bit;
                 moved = true;
             }
         }
         if done == full {
             pos += 1;
-            at += if pos.is_multiple_of(per) {
-                stride - per + 1
+            at += if PER == 1 || pos.is_multiple_of(PER) {
+                stride - PER + 1
             } else {
                 1
             };
@@ -504,6 +719,26 @@ fn lanes(
         }
     }
     Ok(())
+}
+
+/// Test dispatcher preserving the original `lanes()` signature over [`lanes_const`].
+#[cfg(test)]
+fn lanes(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    fetch: impl FnMut(usize) -> Option<u8>,
+    records: &mut [u8],
+) -> Result<(), Error> {
+    let src = FnSource(fetch);
+    match (widths.len(), per) {
+        (12, 1) => lanes_const::<12, 1>(t, widths.try_into().unwrap(), blocks, src, records),
+        (12, 2) => lanes_const::<12, 2>(t, widths.try_into().unwrap(), blocks, src, records),
+        (16, 1) => lanes_const::<16, 1>(t, widths.try_into().unwrap(), blocks, src, records),
+        (16, 2) => lanes_const::<16, 2>(t, widths.try_into().unwrap(), blocks, src, records),
+        _ => Err(Error("unsupported lane layout")),
+    }
 }
 
 // Blocks.
@@ -527,18 +762,26 @@ fn interleave(a: u8, b: u8) -> u8 {
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
 /// block into the dictionary.
-fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: &'a T) -> &'a T {
+#[inline(always)]
+fn pick<'a, T>(
+    i: usize,
+    r: usize,
+    history: &'a [T],
+    dictionary: &'a [T],
+    zero: &'a T,
+    counted: &mut [u64; 3],
+) -> &'a T {
     match r {
         0 => {
-            count_reference(0);
+            counted[0] += 1;
             zero
         }
         r if r <= i => {
-            count_reference(1);
-            &history[(i - r) % HISTORY]
+            counted[1] += 1;
+            &history[(i - r) & (HISTORY - 1)]
         }
         r => {
-            count_reference(2);
+            counted[2] += 1;
             &dictionary[r - i - 1]
         }
     }
@@ -572,20 +815,26 @@ const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
 const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
 const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 
+struct PlainFormat<'a> {
+    dictionary: &'a [Plain],
+    widths: &'a Widths,
+    pack: fn(&Plain, &mut [u8]),
+}
+
 fn plain<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
-    dictionary: &[Plain],
-    w: &Widths,
+    history: &mut [Plain],
+    fmt: &PlainFormat<'_>,
     residual: impl Fn(&[u8]) -> Plain,
-    pack: fn(&Plain, &mut [u8]),
+    counted: &mut [u64; 3],
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
+    let w = fmt.widths;
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let ep_ref = &pick(i, ep_ref, history, fmt.dictionary, &zero, counted).ep;
+        let ix_ref = &pick(i, ix_ref, history, fmt.dictionary, &zero, counted).ix;
         let mut v = residual(s);
         for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
@@ -593,8 +842,8 @@ fn plain<'a>(
         for ((v, r), bits) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
             *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
         }
-        history[i % HISTORY] = v;
-        pack(&v, block);
+        history[i & (HISTORY - 1)] = v;
+        (fmt.pack)(&v, block);
     }
     Ok(())
 }
@@ -815,9 +1064,10 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
 fn bc7<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
+    history: &mut [(Bc7Ep, Bc7Ix)],
     t: &Tables,
+    counted: &mut [u64; 3],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -854,7 +1104,7 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, history, &t.bc7, &zero, counted).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -877,7 +1127,7 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, history, &t.bc7, &zero, counted).1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -896,7 +1146,7 @@ fn bc7<'a>(
                 }
             }
         }
-        history[i % HISTORY] = (ep, ix);
+        history[i & (HISTORY - 1)] = (ep, ix);
         bc7_pack(&ep, &ix, prec, block);
     }
     Ok(())
@@ -1115,9 +1365,10 @@ fn bc6_index_bits(mode: u8) -> u8 {
 fn bc6<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
+    history: &mut [(Bc6Ep, Bc6Ix)],
     dictionary: &[(Bc6Ep, Bc6Ix)],
+    counted: &mut [u64; 3],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1149,7 +1400,7 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, history, dictionary, &zero, counted).0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1173,7 +1424,7 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, history, dictionary, &zero, counted).1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
@@ -1185,7 +1436,7 @@ fn bc6<'a>(
                 ix.ix[p] = add_index(v, bits, rx.ix[p], bc6_index_bits(rx.mode));
             }
         }
-        history[i % HISTORY] = (ep, ix);
+        history[i & (HISTORY - 1)] = (ep, ix);
         // Fields: the working value has its top bit flipped.
         let field = |k: usize, c: usize| {
             let sh = if k == 0 { shift[0] } else { shift[1 + c] };
@@ -1624,10 +1875,10 @@ mod tests {
                             left: 1,
                             ..Default::default()
                         };
-                        lane.step(&t).unwrap();
+                        lane.step(&t);
                         let (sym, next) = reference_decode(&t, model, x);
                         assert_eq!(
-                            (lane.out, lane.x),
+                            (lane.out_opt(), lane.x),
                             (Some(sym), next),
                             "model {model} x {x:#x}"
                         );
@@ -1755,5 +2006,32 @@ mod tests {
             let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
             assert!(ok, "entry {k}: {:?}", ix.ix);
         }
+    }
+
+    #[test]
+    fn reference_counting_and_scratch_reuse_are_exact() {
+        let t = Tables::parse(&tables()).unwrap();
+        // Block 0: ep_ref=0 (none), ix_ref=0 (none).
+        // Block 1: ep_ref=1 (history), ix_ref=1 (history).
+        // Block 2: ep_ref=5 (dictionary, since 5 > 2), ix_ref=5 (dictionary).
+        let mut b0 = vec![0, 0, zigzag(10), zigzag(-3)];
+        b0.extend((0..8).map(|k| ((2 * k) & 7) | ((2 * k + 1) & 7) << 3));
+        let mut b1 = vec![0, 1, zigzag(1), zigzag(1)];
+        b1.extend((0..8).map(|_| 1 | (1 << 3)));
+        let mut b2 = vec![0, 5, zigzag(2), zigzag(0)];
+        b2.extend((0..8).map(|_| 0));
+        let src = stream(&t, &BC4_LANES, 1, &[b0, b1, b2]);
+
+        let mut dst1 = [0u8; 24];
+        let mut dst2 = [0u8; 24];
+        let mut counted1 = [0u64; 3];
+        decode_counted(4, &src, &mut dst1, &t, &mut counted1).unwrap();
+        assert_eq!(counted1, [2, 2, 2]);
+
+        // Second decode reuses thread-local `records` and `plain` history without stale leaks.
+        let mut counted2 = [0u64; 3];
+        decode_counted(4, &src, &mut dst2, &t, &mut counted2).unwrap();
+        assert_eq!(counted2, [2, 2, 2]);
+        assert_eq!(dst1, dst2);
     }
 }

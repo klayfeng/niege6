@@ -96,6 +96,10 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// Eligible for GFX10.3 RB+ GPU compute detiling (`VICTORY_GPU_DETILE=1`).
+    gpu_detile: std::sync::atomic::AtomicBool,
+    /// Section-placed source prepared during `Staging::detile` for GPU compute detiling.
+    gpu_placed: Mutex<Option<crate::inplace::Placed>>,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -918,6 +922,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let baking = BAKING.get();
     if baking {
         staging.exact.store(true, Relaxed);
+        if staging.gpu_detile.swap(false, Relaxed) {
+            let mut last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            last.hash = None;
+            last.asked = 0;
+        }
     }
     let picking = PICKING.get();
     if picking.is_none() {
@@ -986,10 +995,16 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.uploaded.store(true, Relaxed);
         return;
     }
-    // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
-    // the list is submitted, after the check that refreshes the staging
-    // buffer, and the copy goes on the list's prelude ([`PreludeUpload`]).
-    if prelude_uploads() && !baking {
+    // With `VICTORY_PRELUDE_UPLOADS=1` or `VICTORY_GPU_DETILE=1` on an
+    // eligible large 2D texture: whether to upload is decided when the list is
+    // submitted, after the check that refreshes the staging buffer, and the
+    // copy (or GPU compute detile dispatch) runs on the list's prelude
+    // ([`PreludeUpload`]), without disturbing the main list's bound pipeline.
+    let use_gpu_detile = !baking && staging.can_gpu_detile();
+    if !baking && (prelude_uploads() || use_gpu_detile) {
+        if use_gpu_detile {
+            staging.gpu_detile.store(true, Relaxed);
+        }
         if no_wait() && fill_unlocked() {
             let there = match picking {
                 Some(there) if there != u64::MAX => there,
@@ -998,7 +1013,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand });
+        list.defer_prelude_upload(PreludeUpload {
+            staging,
+            copy,
+            on_demand,
+            gpu_job: None,
+        });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1111,6 +1131,7 @@ pub(crate) struct PreludeUpload {
     staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     on_demand: Option<crate::resource::OnDemand>,
+    gpu_job: Option<crate::compute_detile::GpuDetileJob>,
 }
 
 impl PreludeUpload {
@@ -1124,13 +1145,34 @@ impl PreludeUpload {
     /// list's prelude records the copy into the host texture, with what the
     /// list's own upload noted when it was recorded (a host copy grown, the
     /// levels on demand given memory, what the host copy holds).
-    pub(crate) fn finish_refresh(&self) -> Option<bool> {
+    pub(crate) fn finish_refresh(&mut self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        if let Some(placed) = self.staging.gpu_placed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.gpu_job = crate::compute_detile::GpuDetiler::global().and_then(|detiler| {
+                let host = host()?;
+                detiler.prepare_job(
+                    host,
+                    self.copy.clone(),
+                    &self.staging.layout,
+                    placed,
+                    self.staging.first,
+                    first_upload,
+                )
+            });
+            if self.gpu_job.is_none() {
+                crate::compute_detile::STATS[3].fetch_add(1, Relaxed);
+                let size = self.staging.read;
+                with_read(size, |read| {
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.staging.memory, size, false);
+                    self.staging.detile_cpu(read);
+                });
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         // A host copy that took the place of one with fewer levels: the slots
@@ -1157,9 +1199,19 @@ impl PreludeUpload {
         Some(first_upload)
     }
 
-    /// Records the copy of the staging buffer into the host texture on
-    /// `list` (the prelude), the host texture in the copy destination state.
-    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+    /// Records the copy (or GPU compute detile dispatch + copy) into the host
+    /// texture on `list` (the prelude), the host texture in the copy
+    /// destination state.
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, host_list: &HostList) {
+        if let Some(job) = &self.gpu_job
+            && let Some(detiler) = crate::compute_detile::GpuDetiler::global()
+        {
+            detiler.record_job(list, job);
+            host_list.keep(&job.placed_buffer);
+            host_list.keep(&job._placed_heap);
+            host_list.keep(&job.scratch);
+            return;
+        }
         let texture = &self.copy.texture;
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
@@ -1890,9 +1942,39 @@ impl Staging {
         size
     }
 
-    /// Detiles `tiled` (the texture's memory) into the staging buffer.
+    /// Whether this staging texture meets the static eligibility criteria for
+    /// GFX10.3 RB+ GPU compute detiling (`VICTORY_GPU_DETILE=1`).
+    fn can_gpu_detile(&self) -> bool {
+        crate::compute_detile::enabled()
+            && !self.on_demand
+            && !self.movie_plane()
+            && self.read >= crate::compute_detile::MIN_GPU_DETILE_BYTES
+            && (self.first == self.level0 || self.layout.slices == 1)
+            && self.bytes <= u64::from(u32::MAX)
+            && crate::compute_detile::layout_supported(&self.layout)
+    }
+
+    /// Detiles `tiled` (the texture's memory) into the staging buffer, or
+    /// stages a zero-shadow section placement for GPU compute detiling when
+    /// `VICTORY_GPU_DETILE=1` is active and the source pages are contiguous.
     fn detile(&self, tiled: &[u8]) {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        self.dirty.store(true, Relaxed);
+        if self.gpu_detile.load(Relaxed) && self.can_gpu_detile() {
+            if crate::compute_detile::GpuDetiler::global().is_some()
+                && let Some(placed) = crate::inplace::place_section_for(self.memory as u64, self.read as u64, false)
+                && placed.bias % 16 == 0
+            {
+                *self.gpu_placed.lock().unwrap_or_else(|e| e.into_inner()) = Some(placed);
+                return;
+            }
+            crate::compute_detile::STATS[3].fetch_add(1, Relaxed);
+        }
+        self.detile_cpu(tiled);
+    }
+
+    /// CPU detiling path into the mapped staging buffer.
+    fn detile_cpu(&self, tiled: &[u8]) {
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -2404,6 +2486,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        gpu_detile: std::sync::atomic::AtomicBool::new(false),
+        gpu_placed: Mutex::new(None),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

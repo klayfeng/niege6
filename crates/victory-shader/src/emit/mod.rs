@@ -123,9 +123,11 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    COMPACT_PAGE_COPY_MASK, COMPACT_PAGE_OFFSET_SHIFT, COMPACT_PAGE_READ_ONLY, MEMORY_FAULTS, MEMORY_PAGES,
+    MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAP_BYTE_OFFSET,
+    SLOT_REMAP_COUNT, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE,
+    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER,
+    VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views, set_raw_views, set_view_heap_limit, slot_remap, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -426,6 +428,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(u8::from(shader::slot_remap()));
+    out.push(u8::from(lower::compact_page_dir()));
+    out.push(u8::from(intersect::bvh_fast_math()));
+    out.push(u8::from(lower::water_wave32_fix()));
     out
 }
 
@@ -740,8 +746,10 @@ pub fn emit(
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
         // `VICTORY_WAVE_WIDE=safe`: generalize wave32 widening to any 64-thread single-console-wave
         // compute shader except known TDR-prone `ptfx_CS_lightAtlas` shaders (or digests listed in
-        // `VICTORY_WAVE_WIDE_DENY`), fixing `no wave32 lowering` draw drops without fragile allowlists.
-        let wide_safe = wide_option.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("safe"))
+        // `VICTORY_WAVE_WIDE_DENY`), while preserving `scene_kernel` (including the 128-thread
+        // allowlisted kernel) and enforcing the static TDR safety gate inside `widen()`.
+        let wide_safe_opt = wide_option.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("safe"));
+        let wide_safe = wide_safe_opt
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
             && !c.parts.iter().any(|part| part.data.windows(b"ptfx_CS_lightAtlas".len()).any(|w| w == b"ptfx_CS_lightAtlas"))
             && !{
@@ -752,7 +760,10 @@ pub fn emit(
                     !d.is_empty() && hex.starts_with(&d.to_ascii_lowercase())
                 })
             };
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1") || wide_safe;
+        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1")
+            || (wide_safe_opt && scene_kernel)
+            || wide_safe;
+        let safe_gate = wide_safe && !scene_kernel;
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -790,7 +801,7 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, driver_loop, wide_on);
+                        let again = widen(c, native, base, why, driver_loop, wide_on, safe_gate);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -852,7 +863,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -902,6 +913,7 @@ fn widen(
     why: bool,
     active_loop_only: bool,
     groups: bool,
+    safe_gate: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -995,6 +1007,19 @@ fn widen(
                     ir::Exit::Branch { taken, not_taken } if taken <= *latch && not_taken > *latch
                 )
             {
+                return r;
+            }
+        }
+        if safe_gate {
+            let mut candidate = wide.clone();
+            candidate.extend(more.iter().copied());
+            if lower::unsafe_group_sync_for_wide(p, &st, &candidate) {
+                if why {
+                    eprintln!(
+                        "WAVE64-WIDE rejected by static TDR safety gate ({} candidate branches)",
+                        candidate.len()
+                    );
+                }
                 return r;
             }
         }

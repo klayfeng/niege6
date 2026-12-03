@@ -230,16 +230,12 @@ fn resolve_card_limits(
     (min_bytes, max_bytes)
 }
 
-/// The smallest title buffer whose copy goes to the card's memory, and the
-/// most bytes of such copies (their "before" twins not counted: a copy
-/// shaders write takes its size twice), both in bytes:
-/// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
-/// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
-/// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
-/// on `>= 20 GiB` budgets), and explicit env vars always override.
-fn card_limits() -> (u64, u64) {
-    static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-    *LIMITS.get_or_init(|| {
+/// Raw `(min_bytes, max_bytes)` thresholds before [`card_all`] zeroes `min_bytes`.
+/// Used both by [`card_limits`] and by tiered zero-shadow routing so large vs.
+/// small/medium buffers stay distinguishable even with `VICTORY_CARD_ALL=1`.
+fn card_limits_raw() -> (u64, u64) {
+    static RAW: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *RAW.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
         let (mut min_bytes, max_bytes) = resolve_card_limits(
@@ -257,6 +253,22 @@ fn card_limits() -> (u64, u64) {
         {
             min_bytes = kib << 10;
         }
+        (min_bytes, max_bytes)
+    })
+}
+
+/// The smallest title buffer whose copy goes to the card's memory, and the
+/// most bytes of such copies (their "before" twins not counted: a copy
+/// shaders write takes its size twice), both in bytes:
+/// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
+/// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
+/// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
+/// on `>= 20 GiB` budgets), and explicit env vars always override.
+fn card_limits() -> (u64, u64) {
+    static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let (mut min_bytes, max_bytes) = card_limits_raw();
         if card_all() {
             min_bytes = 0;
         }
@@ -268,6 +280,75 @@ fn card_limits() -> (u64, u64) {
         );
         (min_bytes, max_bytes)
     })
+}
+
+/// Upper bound of the low 32-bit graphics heap: buffers placed below 4 GiB
+/// stay on local GDDR6 even when tiered zero-shadow routing is active.
+const GRAPHICS_HEAP_32BIT_LIMIT: u64 = 0x1_0000_0000;
+
+/// Whether tiered zero-shadow routing is active alongside `VICTORY_CARD_ALL=1`
+/// (`VICTORY_ZERO_SHADOW_TIERED`, enabled by default unless set to `"0"`).
+///
+/// Hot/large/UAV buffers stay on local GDDR6; cold/streaming read-only small
+/// and medium buffers inside contiguous `SEC_COMMIT` sections are routed to
+/// `inplace::place_section_for` instead of being blocked wholesale by `!big`.
+pub(crate) fn zero_shadow_tiered() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ZERO_SHADOW_TIERED").is_none_or(|v| v != "0"))
+}
+
+/// Buffers and bytes routed to zero-shadow `SEC_COMMIT` placement via
+/// [`zero_shadow_tiered`] while `VICTORY_CARD_ALL=1` was active.
+static ZERO_SHADOW_TIERED_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Decides whether a title buffer at `start` (aligned size `size`) is eligible
+/// for zero-shadow `SEC_COMMIT` section placement even when `big` is true
+/// (e.g. under `VICTORY_CARD_ALL=1`).
+///
+/// Hot buffers in the 32-bit graphics heap (`< 0x1_0000_0000`), large buffers
+/// (`size >= card_min_bytes`), and buffers created with UAV write access
+/// (`allows_uav`) always stay on local GDDR6 (`false`).
+fn allow_tiered_zero_shadow(
+    tiered_on: bool,
+    zero_shadow_sections_on: bool,
+    start: u64,
+    size: u64,
+    card_min_bytes: u64,
+    allows_uav: bool,
+) -> bool {
+    if !tiered_on || !zero_shadow_sections_on {
+        return false;
+    }
+    let hot_or_large = start < GRAPHICS_HEAP_32BIT_LIMIT
+        || (card_min_bytes > 0 && size >= card_min_bytes)
+        || allows_uav;
+    !hot_or_large
+}
+
+/// Returns whether a live title buffer object was created with
+/// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` (`0x4`).
+/// Must be called while the `BUFFERS` map proves `resource` is still live.
+fn resource_allows_uav(resource: usize) -> bool {
+    const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
+    const _: () = assert!(size_of::<crate::resource::ResourceDesc>() == 56);
+    if resource == 0 {
+        return false;
+    }
+    let this = resource as crate::object::This;
+    if !crate::resource::is_resource(this) {
+        return false;
+    }
+    let mut desc = std::mem::MaybeUninit::<crate::resource::ResourceDesc>::uninit();
+    // SAFETY: `is_resource(this)` confirmed `this` is a live `Resource` whose
+    // COM vtable slot 10 is `resource_desc(this: This, out: *mut ResourceDesc)`.
+    unsafe {
+        let vtable = *this.cast::<*const *const ()>();
+        let get_desc: extern "system" fn(crate::object::This, *mut crate::resource::ResourceDesc) =
+            std::mem::transmute(*vtable.add(10));
+        get_desc(this, desc.as_mut_ptr());
+        let words = desc.as_ptr().cast::<[u32; 14]>().read_unaligned();
+        words[12] & ALLOW_UNORDERED_ACCESS != 0
+    }
 }
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
@@ -6027,9 +6108,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
         }
     }
-    // Extract (key, buf_len) under read lock, then create D3D12 resources WITHOUT holding
+    // Extract (key, buf_len, allows_uav) under read lock, then create D3D12 resources WITHOUT holding
     // BUFFERS.write() (ReVIctory 3e5cb1d: cuts global write-lock contention from 7.48 ms to 0.00 ms).
-    let (key, buf_len) = {
+    let (key, buf_len, allows_uav) = {
         let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
         let found = map
             .range(..=(address, usize::MAX))
@@ -6039,7 +6120,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             .map(|(k, e)| (*k, e.end - k.0, e.shadow.clone()));
         match found {
             Some((_, _, Some(shadow))) => return Some(shadow),
-            Some((k, buf_len, None)) => (k, buf_len),
+            Some((k, buf_len, None)) => (k, buf_len, resource_allows_uav(k.1)),
             None => {
                 drop(map);
                 return loose(address, end, len <= 1, any);
@@ -6049,9 +6130,30 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let len = buf_len;
     let size = len.next_multiple_of(1 << 16);
     let big = cards() && (size >= card_limits().0 || card_all());
+    let tiered_section = allow_tiered_zero_shadow(
+        zero_shadow_tiered(),
+        crate::inplace::zero_shadow_sections(),
+        key.0,
+        size,
+        card_limits_raw().0,
+        allows_uav,
+    );
     let made: Arc<Shadow> = if let Some(placed) = crate::port::place_for(key.0, len, false) {
         Arc::new(Shadow::placed(placed, key.0, len, false))
     } else if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        Arc::new(Shadow::placed(placed, key.0, len, false))
+    } else if big && tiered_section && let Some(placed) = crate::inplace::place_section_for(key.0, len, false) {
+        let count = ZERO_SHADOW_TIERED_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let total = ZERO_SHADOW_TIERED_STATS[1].fetch_add(len, Ordering::Relaxed) + len;
+        if count == 1 || count.is_multiple_of(256) {
+            tracing::info!(
+                buffers = count,
+                kib = total >> 10,
+                start = format_args!("{:#x}", key.0),
+                len,
+                "tiered zero-shadow placed cold read-only buffer in SEC_COMMIT section despite VICTORY_CARD_ALL=1"
+            );
+        }
         Arc::new(Shadow::placed(placed, key.0, len, false))
     } else if wc_bar()
         && len >= wc_bar_min()
@@ -6999,9 +7101,29 @@ mod write_combined_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of,
+        GRAPHICS_HEAP_32BIT_LIMIT, WINDOW, allow_tiered_zero_shadow, cover, default_card_limits_mb,
+        grid, holder, longest_tail, resolve_card_limits, tail_of, window_of,
     };
+
+    #[test]
+    fn zero_shadow_tiered_routing_rules() {
+        const MIB: u64 = 1 << 20;
+        let cold_addr = GRAPHICS_HEAP_32BIT_LIMIT + 0x2000_0000;
+        let hot_32bit_addr = GRAPHICS_HEAP_32BIT_LIMIT - 0x10_0000;
+
+        // Cold, read-only, small/medium buffer above 4 GiB is eligible even with VICTORY_CARD_ALL=1.
+        assert!(allow_tiered_zero_shadow(true, true, cold_addr, 256 << 10, 4 * MIB, false));
+        // Disabled via switch or zero-shadow sections off.
+        assert!(!allow_tiered_zero_shadow(false, true, cold_addr, 256 << 10, 4 * MIB, false));
+        assert!(!allow_tiered_zero_shadow(true, false, cold_addr, 256 << 10, 4 * MIB, false));
+        // Hot 32-bit graphics heap (< 4 GiB) stays on local GDDR6.
+        assert!(!allow_tiered_zero_shadow(true, true, hot_32bit_addr, 256 << 10, 4 * MIB, false));
+        // Large buffers (>= card_min_bytes) stay on local GDDR6.
+        assert!(!allow_tiered_zero_shadow(true, true, cold_addr, 4 * MIB, 4 * MIB, false));
+        assert!(!allow_tiered_zero_shadow(true, true, cold_addr, 16 * MIB, 4 * MIB, false));
+        // UAV-writable buffers stay on local GDDR6.
+        assert!(!allow_tiered_zero_shadow(true, true, cold_addr, 256 << 10, 4 * MIB, true));
+    }
 
     #[test]
     fn card_limits_scale_with_local_vram_budget() {

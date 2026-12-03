@@ -1730,6 +1730,27 @@ fn into_destination(
     Ok(())
 }
 
+/// Maximum retained capacity of the per-thread scatter-page scratch buffer (64 MiB).
+const MAX_PAGES_SCRATCH: usize = 64 << 20;
+
+thread_local! {
+    static PAGE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_page_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    PAGE_SCRATCH.with_borrow_mut(|scratch| {
+        if scratch.len() < len {
+            scratch.resize(len, 0);
+        }
+        let result = f(&mut scratch[..len]);
+        if scratch.capacity() > MAX_PAGES_SCRATCH {
+            scratch.clear();
+            scratch.shrink_to_fit();
+        }
+        result
+    })
+}
+
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
 fn into_pages(
     pages: &[usize],
@@ -1744,44 +1765,57 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
-    // A page the title has just made, or a view the host refuses for a moment (commit
-    // or address space short while a load maps many at once), can come right a little
-    // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
-    // about 1.5 s in all).
-    static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let retries = *RETRIES.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
-    });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
-    let mut tries = 0;
-    while !written && tries < retries {
-        std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
-        tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
-    }
-    if written {
-        super::xmem::pages_written(pages, offset, n);
-        if tries > 0 {
-            tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
+    with_page_scratch(len, |data| {
+        let n = fill(data)?.min(len);
+        // A page the title has just made, or a view the host refuses for a moment (commit
+        // or address space short while a load maps many at once), can come right a little
+        // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
+        // about 1.5 s in all).
+        static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let retries = *RETRIES.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_RETRIES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(12)
+        });
+        let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+        let mut tries = 0;
+        while !written && tries < retries {
+            std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
+            tries += 1;
+            written = super::xmem::write_physical(pages, offset, &data[..n]);
         }
-        Ok(())
-    } else {
-        let known = super::xmem::pages_known(pages, offset, len);
-        tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
-        // Said aloud: the title never reads a request's result
-        // (it only polls for completion), so a destination left unwritten
-        // is a model or texture that silently holds whatever its pages
-        // held before.
-        tracing::warn!(
-            offset,
-            len,
-            pages = pages.len(),
-            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
-        );
-        Err(E_INVALIDARG)
-    }
+        if written {
+            super::xmem::pages_written(pages, offset, n);
+            if tries > 0 {
+                tracing::info!(
+                    offset,
+                    len,
+                    tries,
+                    "dstorage: a destination's physical pages written after a retry"
+                );
+            }
+            Ok(())
+        } else {
+            let known = super::xmem::pages_known(pages, offset, len);
+            tracing::warn!(
+                known,
+                last_error = std::io::Error::last_os_error().raw_os_error(),
+                "dstorage: retries used up"
+            );
+            // Said aloud: the title never reads a request's result
+            // (it only polls for completion), so a destination left unwritten
+            // is a model or texture that silently holds whatever its pages
+            // held before.
+            tracing::warn!(
+                offset,
+                len,
+                pages = pages.len(),
+                "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
+            );
+            Err(E_INVALIDARG)
+        }
+    })
 }
 
 /// The page numbers `list` holds now, one per 64 KiB of destination.
@@ -1841,6 +1875,20 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<10> as *const (),   // 0x50 (2020: error record)
     missing::<11> as *const (),   // 0x58 (2020: queue info)
 ]);
+
+/// Persists the host D3D12 pipeline library (`host-pipelines.bin`) to disk.
+/// Bridged here so `victory warm` can flush the library without adding a
+/// direct `victory-gpu` dependency to `apps/victory`.
+#[doc(hidden)]
+pub fn save_pipeline_cache() {
+    victory_gpu::pipeline::save_pipeline_cache();
+}
+
+/// Compiles a serialized pipeline payload inside a `victory warm --worker` process.
+#[doc(hidden)]
+pub fn compile_worker_payload(payload: &[u8]) -> Result<bool, &'static str> {
+    victory_gpu::shader_cache::compile_worker_payload(payload)
+}
 
 pub(crate) fn module() -> HleModule {
     HleModule {
@@ -2639,5 +2687,29 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn page_scratch_reuses_buffer_and_shrinks_past_cap() {
+        let ptr1 = with_page_scratch(128 << 10, |buf| {
+            buf.fill(0x5a);
+            buf.as_ptr() as usize
+        });
+        let ptr2 = with_page_scratch(64 << 10, |buf| {
+            assert_eq!(buf.len(), 64 << 10);
+            buf.as_ptr() as usize
+        });
+        assert_eq!(ptr1, ptr2, "buffer under cap should be reused in place");
+        assert!(PAGE_SCRATCH.with_borrow(Vec::capacity) >= (128 << 10));
+
+        with_page_scratch(MAX_PAGES_SCRATCH + 4096, |buf| {
+            buf[0] = 1;
+            buf[buf.len() - 1] = 2;
+        });
+        assert_eq!(
+            PAGE_SCRATCH.with_borrow(Vec::capacity),
+            0,
+            "oversized buffer above 64 MiB cap should be released"
+        );
     }
 }

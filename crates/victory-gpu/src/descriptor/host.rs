@@ -173,9 +173,13 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// Dynamic descriptor slot allocator: 64-bit chunked bitmap + segregated
+    /// free buckets (1/2/4/8/16 slots) replacing linear `Vec<bool>` scans.
+    next: Mutex<DynamicPool>,
+    /// Optional sparse static-slot remapper (`VICTORY_SLOT_REMAP=1`): maps
+    /// out-of-range title slots (`>= count`) into compact host slots backed by
+    /// the 4 MiB indirection table appended to `strides`.
+    remap: Mutex<SlotRemap>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -2408,7 +2412,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).is_taken((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2610,6 +2614,246 @@ fn constant_host_and_holds() -> Option<(&'static crate::host::Host, bool)> {
     Some((host()?, holds))
 }
 
+/// Segregated free-bucket + 64-bit chunked bitmap allocator for dynamic
+/// descriptor slots. Replaces linear `Vec<bool>` scanning to cut lock hold
+/// times to nanoseconds under heavy table churn.
+struct DynamicPool {
+    len: usize,
+    cursor: usize,
+    bits: Vec<u64>,
+    /// Exact-size O(1) free caches for sizes `[1, 2, 4, 8, 16]`.
+    buckets: [Vec<u32>; 5],
+}
+
+impl DynamicPool {
+    const BUCKET_CAP: usize = 2048;
+
+    fn new(len: usize) -> Self {
+        let words = len.div_ceil(64);
+        let mut bits = vec![0u64; words];
+        // Mark tail padding bits beyond `len` as permanently taken so word scans never overshoot.
+        let rem = len % 64;
+        if rem != 0 && let Some(last) = bits.last_mut() {
+            *last = !((1u64 << rem) - 1);
+        }
+        Self {
+            len,
+            cursor: 0,
+            bits,
+            buckets: Default::default(),
+        }
+    }
+
+    fn bucket_of(n: usize) -> Option<usize> {
+        match n {
+            1 => Some(0),
+            2 => Some(1),
+            4 => Some(2),
+            8 => Some(3),
+            16 => Some(4),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn is_taken(&self, index: usize) -> Option<bool> {
+        if index >= self.len {
+            return None;
+        }
+        Some((self.bits[index >> 6] & (1u64 << (index & 63))) != 0)
+    }
+
+    fn range_is_free(&self, start: usize, n: usize) -> bool {
+        if start + n > self.len {
+            return false;
+        }
+        let mut i = start;
+        let end = start + n;
+        while i < end {
+            let w = i >> 6;
+            let bit = i & 63;
+            let take = (64 - bit).min(end - i);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            if (self.bits[w] & mask) != 0 {
+                return false;
+            }
+            i += take;
+        }
+        true
+    }
+
+    fn mark_taken(&mut self, start: usize, n: usize) {
+        let mut i = start;
+        let end = start + n;
+        while i < end {
+            let w = i >> 6;
+            let bit = i & 63;
+            let take = (64 - bit).min(end - i);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            self.bits[w] |= mask;
+            i += take;
+        }
+    }
+
+    fn find_single(&self, from: usize, to: usize) -> Option<usize> {
+        if from >= to {
+            return None;
+        }
+        let mut i = from;
+        while i < to {
+            let w = i >> 6;
+            let bit = i & 63;
+            let word = self.bits[w] | ((1u64 << bit) - 1);
+            if word != u64::MAX {
+                let pos = (w << 6) + word.trailing_ones() as usize;
+                if pos < to {
+                    return Some(pos);
+                }
+                return None;
+            }
+            i = (w + 1) << 6;
+        }
+        None
+    }
+
+    fn find_run(&self, from: usize, to: usize, n: usize) -> Option<usize> {
+        if n == 0 || from + n > to {
+            return None;
+        }
+        if n == 1 {
+            return self.find_single(from, to);
+        }
+        let mut run_start = from;
+        let mut run_len = 0usize;
+        let mut i = from;
+        while i < to {
+            let w = i >> 6;
+            let bit = i & 63;
+            let avail = (64 - bit).min(to - i);
+            let word = self.bits[w];
+            if bit == 0 && avail == 64 {
+                if word == 0 {
+                    run_len += 64;
+                    if run_len >= n {
+                        return Some(run_start);
+                    }
+                    i += 64;
+                    continue;
+                }
+                if word == u64::MAX {
+                    i += 64;
+                    run_start = i;
+                    run_len = 0;
+                    continue;
+                }
+            }
+            let shifted = word >> bit;
+            if (shifted & 1) == 0 {
+                let zeros = (shifted.trailing_zeros() as usize).min(avail);
+                run_len += zeros;
+                if run_len >= n {
+                    return Some(run_start);
+                }
+                i += zeros;
+            } else {
+                let ones = (shifted.trailing_ones() as usize).min(avail);
+                i += ones;
+                run_start = i;
+                run_len = 0;
+            }
+        }
+        None
+    }
+
+    fn alloc(&mut self, n: usize) -> Option<usize> {
+        if n == 0 || n > self.len {
+            return None;
+        }
+        // Fast O(1) path from segregated free buckets for common small table sizes.
+        if let Some(bi) = Self::bucket_of(n) {
+            while let Some(cand) = self.buckets[bi].pop() {
+                let start = cand as usize;
+                if self.range_is_free(start, n) {
+                    self.mark_taken(start, n);
+                    return Some(start);
+                }
+            }
+        }
+        let found = self.find_run(self.cursor, self.len, n).or_else(|| {
+            let wrap_end = self.cursor.saturating_add(n.saturating_sub(1)).min(self.len);
+            self.find_run(0, wrap_end, n)
+        })?;
+        self.mark_taken(found, n);
+        self.cursor = (found + n) % self.len;
+        Some(found)
+    }
+
+    fn release_range(&mut self, start: usize, n: usize) -> u32 {
+        if start >= self.len || n == 0 {
+            return 0;
+        }
+        let end = start.saturating_add(n).min(self.len);
+        let actual_n = end - start;
+        let mut freed = 0u32;
+        let mut i = start;
+        while i < end {
+            let w = i >> 6;
+            let bit = i & 63;
+            let take = (64 - bit).min(end - i);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            freed += (self.bits[w] & mask).count_ones();
+            self.bits[w] &= !mask;
+            i += take;
+        }
+        if freed as usize == actual_n
+            && let Some(bi) = Self::bucket_of(actual_n)
+            && self.buckets[bi].len() < Self::BUCKET_CAP
+        {
+            self.buckets[bi].push(start as u32);
+        }
+        freed
+    }
+}
+
+/// Compact sparse static-slot remapper (`VICTORY_SLOT_REMAP=1`): maps title slots
+/// beyond `direct_limit` into an overflow compact region inside the 1M host heap.
+#[derive(Default)]
+struct SlotRemap {
+    direct_limit: u32,
+    overflow_next: u32,
+    overflow_end: u32,
+    map: std::collections::HashMap<u32, u32>,
+}
+
+impl SlotRemap {
+    fn new(direct_limit: u32, overflow_start: u32, overflow_end: u32) -> Self {
+        Self {
+            direct_limit,
+            overflow_next: overflow_start,
+            overflow_end,
+            map: std::collections::HashMap::new(),
+        }
+    }
+
+    fn resolve_or_assign(&mut self, title_slot: u32) -> Option<u32> {
+        if title_slot < self.direct_limit {
+            return Some(title_slot);
+        }
+        if let Some(&host_slot) = self.map.get(&title_slot) {
+            return Some(host_slot);
+        }
+        if self.overflow_next < self.overflow_end {
+            let slot = self.overflow_next;
+            self.overflow_next += 1;
+            self.map.insert(title_slot, slot);
+            Some(slot)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
 fn find_in_slice(slice: &[bool], n: usize) -> Option<usize> {
     let mut i = 0;
     while i + n <= slice.len() {
@@ -2622,6 +2866,7 @@ fn find_in_slice(slice: &[bool], n: usize) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn find_free_run(taken: &[bool], cursor: usize, n: usize) -> Option<usize> {
     if n == 0 || n > taken.len() || cursor > taken.len() {
         return None;
@@ -2716,19 +2961,44 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
+        let remap_on = !sampler && victory_shader::emit::slot_remap();
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                let stride_bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                let remap_bytes = if remap_on {
+                    u64::from(victory_shader::emit::SLOT_REMAP_COUNT) * 4
+                } else {
+                    0
+                };
+                let bytes = stride_bytes + remap_bytes;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
+                    if remap_on {
+                        let remap_ptr = data.add(victory_shader::emit::SLOT_REMAP_BYTE_OFFSET as usize).cast::<u32>();
+                        let null_slot = size.saturating_sub(1);
+                        let direct = count.min(victory_shader::emit::SLOT_REMAP_COUNT);
+                        for i in 0..direct {
+                            remap_ptr.add(i as usize).write(i);
+                        }
+                        for i in direct..victory_shader::emit::SLOT_REMAP_COUNT {
+                            remap_ptr.add(i as usize).write(null_slot);
+                        }
+                    }
                     buffer.GetGPUVirtualAddress()
                 };
                 crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        // When `VICTORY_SLOT_REMAP=1` on a capped 1M heap, reserve the top 32,768 slots of the
+        // static region for remapping out-of-range title static slots (`>= count`).
+        let (remap_direct, remap_ov_start, remap_ov_end) = if remap_on && count > 65_536 {
+            (count - 32_768, count - 32_768, count)
+        } else {
+            (count, count, count)
+        };
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -2752,7 +3022,8 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new(DynamicPool::new(extra as usize)),
+            remap: Mutex::new(SlotRemap::new(remap_direct, remap_ov_start, remap_ov_end)),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2931,24 +3202,20 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
+        let mut pool = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
+        let n_usize = n as usize;
         let end = self.dynamic as usize;
-        let found = if enough { find_free_run(taken, cursor, n) } else { None };
+        let found = if enough { pool.alloc(n_usize) } else { None };
         let Some(first) = found else {
             if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if times.is_power_of_two() {
-                tracing::warn!(n, times, dynamic = end, "no free dynamic descriptor slots: a table is not made");
+                tracing::warn!(n = n_usize, times, dynamic = end, "no free dynamic descriptor slots: a table is not made");
             }
             #[cfg(feature = "diagnostics")]
             {
@@ -2960,10 +3227,43 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
+        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + first as u32)
+    }
+
+    /// Translates a dynamic host heap slot into the shader-visible descriptor
+    /// index expected by `emit/shader.rs` (`+SLOT_REMAP_COUNT` tag when
+    /// `VICTORY_SLOT_REMAP=1`, unchanged otherwise).
+    pub(crate) fn dynamic_shader_slot(host_slot: u32) -> u32 {
+        if victory_shader::emit::slot_remap() {
+            host_slot.saturating_add(victory_shader::emit::SLOT_REMAP_COUNT)
+        } else {
+            host_slot
+        }
+    }
+
+    /// Resolves a title static slot into a host slot when `VICTORY_SLOT_REMAP=1`,
+    /// assigning an overflow slot in the compact region and updating the 4 MiB
+    /// GPU indirection table for title slots past the direct static limit.
+    #[allow(dead_code)]
+    pub(crate) fn resolve_static_slot(&self, title_slot: u32) -> Option<u32> {
+        if !victory_shader::emit::slot_remap() {
+            return (title_slot < self.count).then_some(title_slot);
+        }
+        if title_slot >= victory_shader::emit::SLOT_REMAP_COUNT {
+            return None;
+        }
+        let host_slot = self.remap.lock().unwrap_or_else(|e| e.into_inner()).resolve_or_assign(title_slot)?;
+        if let Some((_, _, data)) = &self.strides {
+            // SAFETY: `strides` has `SLOT_REMAP_COUNT` u32 entries appended at `SLOT_REMAP_BYTE_OFFSET`.
+            unsafe {
+                let table = (*data as *mut u8)
+                    .add(victory_shader::emit::SLOT_REMAP_BYTE_OFFSET as usize)
+                    .cast::<u32>();
+                table.add(title_slot as usize).write_volatile(host_slot);
+            }
+        }
+        Some(host_slot)
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -4196,17 +4496,13 @@ impl HostHeap {
         if id != self.id || ranges.is_empty() {
             return;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let mut total_given = 0u32;
         for &(first, n) in ranges {
             let Some(at) = first.checked_sub(self.count) else {
                 continue;
             };
-            let end = (at + n).min(self.dynamic) as usize;
-            if let Some(slots) = guard.1.get_mut(at as usize..end) {
-                total_given += slots.iter().filter(|taken| **taken).count() as u32;
-                slots.fill(false);
-            }
+            total_given += pool.release_range(at as usize, n as usize);
         }
         if total_given > 0 {
             self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
@@ -8302,6 +8598,37 @@ mod zero_alloc_tests {
         // Fragmented buffer with no run of length 3
         let fragmented = [false, false, true, false, false, true, false, false];
         assert_eq!(find_free_run(&fragmented, 0, 3), None);
+    }
+
+    #[test]
+    fn dynamic_pool_bitmap_and_buckets_alloc_release_coalesce() {
+        let mut pool = DynamicPool::new(130);
+        // Single & multi-word allocations
+        let a = pool.alloc(1).unwrap();
+        let b = pool.alloc(4).unwrap();
+        let c = pool.alloc(64).unwrap();
+        assert_eq!(a, 0);
+        assert_eq!(b, 1);
+        assert_eq!(c, 5);
+        // Release 4 -> cached in bucket[2], popped O(1) on next alloc(4)
+        assert_eq!(pool.release_range(b, 4), 4);
+        assert_eq!(pool.alloc(4), Some(b));
+        // Double release reports 0 freed
+        assert_eq!(pool.release_range(a, 1), 1);
+        assert_eq!(pool.release_range(a, 1), 0);
+        // Coalescing across 64-bit word boundary
+        assert_eq!(pool.release_range(b, 4), 4);
+        assert_eq!(pool.release_range(c, 64), 64);
+        assert_eq!(pool.alloc(128), Some(0));
+        assert_eq!(pool.alloc(3), None);
+
+        // Sparse static-slot remapper
+        let mut remap = SlotRemap::new(100, 100, 102);
+        assert_eq!(remap.resolve_or_assign(42), Some(42));
+        assert_eq!(remap.resolve_or_assign(700_000), Some(100));
+        assert_eq!(remap.resolve_or_assign(700_000), Some(100));
+        assert_eq!(remap.resolve_or_assign(800_000), Some(101));
+        assert_eq!(remap.resolve_or_assign(900_000), None);
     }
 
     #[test]

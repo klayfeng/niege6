@@ -69,12 +69,30 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+use victory_shader::emit::{
+    COMPACT_PAGE_COPY_MASK, COMPACT_PAGE_OFFSET_SHIFT, COMPACT_PAGE_READ_ONLY, MEMORY_FAULTS,
+    MEMORY_PAGES, MEMORY_READ_ONLY,
+};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
+
+/// `VICTORY_COMPACT_PAGE_DIR=1` (off by default): compress each 64 KiB page
+/// directory entry from 8 bytes to 4 bytes (16 MiB -> 8 MiB), matching
+/// `victory_shader::emit::lower::compact_page_dir()`.
+fn compact_page_dir() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPACT_PAGE_DIR").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_BVH_SAFE_COMPACT` (on unless `0`): guard dynamic BVH compaction copies
+/// against stale unready size slots (`asks_size()`), preventing neighbor overlap.
+fn safe_compact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SAFE_COMPACT").is_none_or(|v| v != "0"))
+}
 
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
@@ -144,8 +162,10 @@ struct Packed {
 }
 
 struct Memory {
-    /// The CPU's entries (number, offset), and the copy shaders read.
+    /// The CPU's entries (8B standard or 4B compact), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
+    /// Whether `VICTORY_COMPACT_PAGE_DIR=1` (4-byte entries, 8 MiB directory).
+    compact: bool,
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
@@ -178,6 +198,9 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// Recent dynamic BVH size queries (`size_slot_addr -> asked_frame`) used by
+    /// `VICTORY_BVH_SAFE_COMPACT` to guard compaction copies against stale sizes.
+    size_queries: HashMap<u64, u64>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -199,6 +222,8 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Dynamic BVH compaction copies clamped to safe bounds by `VICTORY_BVH_SAFE_COMPACT`.
+    clamped_compacts: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -222,7 +247,9 @@ pub(crate) struct Ready {
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
-        let bytes = u64::from(MEMORY_PAGES) * 8;
+        let compact = compact_page_dir();
+        let entry_bytes = if compact { 4u64 } else { 8u64 };
+        let bytes = u64::from(MEMORY_PAGES) * entry_bytes;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
@@ -233,9 +260,14 @@ impl Memory {
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
-        tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        tracing::info!(
+            compact,
+            dir_mib = bytes >> 20,
+            "title memory by address: a shader reads or writes through raw addresses"
+        );
         Some(Memory {
             directory: (entries as *mut u32, directory),
+            compact,
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
             numbers: HashMap::new(),
@@ -253,6 +285,7 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            size_queries: HashMap::new(),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -264,8 +297,9 @@ impl Memory {
     /// The directory's entry of `page`.
     fn entry(&self, page: u64) -> *mut u32 {
         debug_assert!(page < u64::from(MEMORY_PAGES));
+        let stride = if self.compact { 1 } else { 2 };
         // SAFETY: inside the directory.
-        unsafe { self.directory.0.add(page as usize * 2) }
+        unsafe { self.directory.0.add(page as usize * stride) }
     }
 
     /// The place in `copies` of the copy that holds `page`, if one does.
@@ -274,7 +308,13 @@ impl Memory {
             return None;
         }
         // SAFETY: an entry of the directory.
-        ((unsafe { self.entry(page).read() } & !MEMORY_READ_ONLY) as usize).checked_sub(1)
+        let word = unsafe { self.entry(page).read() };
+        let masked = if self.compact {
+            word & COMPACT_PAGE_COPY_MASK
+        } else {
+            word & !MEMORY_READ_ONLY
+        };
+        (masked as usize).checked_sub(1)
     }
 
     /// Whether `page` can be given a place: in the directory, not turned down
@@ -346,14 +386,14 @@ impl Memory {
                     let entry = self.entry(at / PAGE);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
-                        close(entry, n, at - first);
+                        close(entry, n, at - first, self.compact);
                     }
                     at += PAGE;
                 }
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+                close(self.entry(page), n, start - shadow.span().0, self.compact);
             }
             return true;
         }
@@ -364,7 +404,7 @@ impl Memory {
                 && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
-                fill(self.entry(page), n, 0);
+                fill(self.entry(page), n, 0, self.compact);
                 return true;
             }
             return false;
@@ -406,7 +446,7 @@ impl Memory {
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0, self.compact);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -482,7 +522,7 @@ impl Memory {
         );
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
-                fill(self.entry(page), n, page * PAGE - first);
+                fill(self.entry(page), n, page * PAGE - first, self.compact);
             }
         }
     }
@@ -607,6 +647,11 @@ impl Memory {
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
             self.take(page, from as usize, to as usize, true);
         }
+        if crate::dxr_bvh::enabled() && len <= 16 << 20 {
+            let mut blob = vec![0u8; len as usize];
+            crate::host::copy_mapped(blob.as_mut_ptr(), address as *const u8, len as usize, false);
+            crate::dxr_bvh::note_static_blas(address, &blob);
+        }
         self.stats.packed += 1;
     }
 
@@ -625,7 +670,7 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
-        crate::watch::wrote(self.entry(page) as usize, 8);
+        crate::watch::wrote(self.entry(page) as usize, if self.compact { 4 } else { 8 });
         self.take(page, 0, PAGE as usize, true);
         true
     }
@@ -712,6 +757,11 @@ impl Memory {
         };
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
+        let raw_bytes = unsafe { std::slice::from_raw_parts(from as *const u8, len) };
+        if crate::dxr_bvh::enabled() {
+            crate::dxr_bvh::note_tlas_instances(raw_bytes);
+        }
+        // SAFETY: as above.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
         let mut seen = std::collections::HashSet::new();
         for &word in words {
@@ -765,7 +815,7 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}, clamped compacts {}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -787,7 +837,8 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.faulted,
+            s.clamped_compacts
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -843,13 +894,27 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
 }
 
 /// [`fill`] of a page stores by address do not reach.
-fn close(entry: *mut u32, n: usize, offset: u64) {
-    fill(entry, n | MEMORY_READ_ONLY as usize, offset);
+fn close(entry: *mut u32, n: usize, offset: u64, compact: bool) {
+    if compact {
+        let copy = ((n as u32) + 1) & COMPACT_PAGE_COPY_MASK;
+        let block = ((offset >> 16) as u32) << COMPACT_PAGE_OFFSET_SHIFT;
+        // SAFETY: an entry of the compact 4-byte directory, under the mutex.
+        unsafe { entry.write_volatile(copy | COMPACT_PAGE_READ_ONLY | block) };
+    } else {
+        fill(entry, n | MEMORY_READ_ONLY as usize, offset, false);
+    }
 }
 
 /// The offset first: a shader that sees the number sees it too.
-fn fill(entry: *mut u32, n: usize, offset: u64) {
-    // SAFETY: an entry of the directory, under the mutex.
+fn fill(entry: *mut u32, n: usize, offset: u64, compact: bool) {
+    if compact {
+        let copy = ((n as u32) + 1) & COMPACT_PAGE_COPY_MASK;
+        let block = ((offset >> 16) as u32) << COMPACT_PAGE_OFFSET_SHIFT;
+        // SAFETY: an entry of the compact 4-byte directory, under the mutex.
+        unsafe { entry.write_volatile(copy | block) };
+        return;
+    }
+    // SAFETY: an entry of the 8-byte directory, under the mutex.
     unsafe {
         entry.add(1).write_volatile(offset as u32);
         entry.write_volatile(n as u32 + 1);
@@ -923,8 +988,43 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
-    if builds && sizes_wait() && asks_size(written, constants, threads) {
-        list.first_use(SIZES);
+    let is_size_query = builds && asks_size(written, constants, threads);
+    if is_size_query {
+        if safe_compact() && let Some(&slot_addr) = written.first() {
+            m.size_queries.insert(slot_addr, frame);
+            if m.size_queries.len() > 2048 {
+                m.size_queries.retain(|_, &mut asked_f| frame.saturating_sub(asked_f) <= 16);
+            }
+        }
+        if sizes_wait() {
+            list.first_use(SIZES);
+        }
+    }
+    // `VICTORY_BVH_SAFE_COMPACT`: detect dynamic compaction copies (`CopyForBVHUpdate`,
+    // threads=[32,1,1]) whose source header `dword 1` node count is uninitialized or
+    // oversized due to a stale size query slot, and cap their write-open span to `VIEW`
+    // (256 KiB) rather than opening 4 MiB across neighboring dynamic structures.
+    let mut safe_compact_cap = false;
+    if builds && safe_compact() && threads == Some([32, 1, 1]) && !written.is_empty() {
+        let recent_query = m
+            .size_queries
+            .values()
+            .any(|&asked_f| frame.saturating_sub(asked_f) <= 2);
+        let src_invalid = addresses.iter().filter(|&&a| a >= 1 << 32 && !written.contains(&a)).any(|&src| {
+            let mut hdr = [0u8; 8];
+            if !crate::texture::committed(src as *const u8, 8) {
+                return false;
+            }
+            crate::host::copy_mapped(hdr.as_mut_ptr(), src as *const u8, 8, false);
+            let dw0 = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            let dw1 = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+            let ver = dw0 & 0xFFFF;
+            ver == 6 && (dw1 == 0 || (u64::from(dw1) + 1) * 64 > PACKED)
+        });
+        if recent_query && src_invalid {
+            safe_compact_cap = true;
+            m.stats.clamped_compacts += 1;
+        }
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
@@ -1002,7 +1102,8 @@ pub(crate) fn ready(
                     (built.1, built.2) = (frame, built.2 + 1);
                 }
                 let before = held(m);
-                m.ready(at, BUILT);
+                let span_len = if safe_compact_cap { VIEW } else { BUILT };
+                m.ready(at, span_len);
                 came[1] += held(m).saturating_sub(before);
             }
         }

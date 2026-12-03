@@ -261,8 +261,34 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// `VICTORY_AMBIENT_GTAO` (on unless `0`): upgrades the 12-tap crease shade in
+/// `raise()` to a 6-direction x 2-step horizon-angle (GTAO-style) occlusion
+/// estimator with thickness falloff to eliminate dark halos around foreground silhouettes.
+fn gtao_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_GTAO").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_AMBIENT_TEMPORAL` (on unless `0`): applies adaptive temporal EMA
+/// smoothing to the 64x36 radiance cells in `keep()` to suppress indoor GI flicker
+/// while reacting rapidly on camera cuts.
+fn temporal_blend() -> f32 {
+    static BLEND: OnceLock<f32> = OnceLock::new();
+    *BLEND.get_or_init(|| {
+        match std::env::var("VICTORY_AMBIENT_TEMPORAL").ok().as_deref().map(str::trim) {
+            Some("0") | Some("off") => 0.0,
+            Some(v) => v
+                .parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .map_or(0.35, |x| x.clamp(0.05, 1.0)),
+            None => 0.35,
+        }
+    })
+}
+
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -272,6 +298,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    float gtao_on; float temporal;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -310,7 +337,16 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    float3 cur = sum / 25.0;
+    uint idx = at.y * CX + at.x;
+    float4 prev = cells[idx];
+    if (temporal > 0.0 && prev.a > 0.0) {
+        float l_prev = dot(prev.rgb, LUMA);
+        float l_diff = abs(dot(cur, LUMA) - l_prev) / max(l_prev, 0.05);
+        float blend = clamp(temporal + l_diff * 0.5, temporal, 1.0);
+        cur = lerp(prev.rgb, cur, blend);
+    }
+    cells[idx] = float4(cur, 1.0);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -434,7 +470,10 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    // Subtle grazing-angle Fresnel boost improves wet-road and water reflections.
+    float ndotv = saturate(dot(n, -v));
+    float fresnel = 1.0 + 0.35 * pow(1.0 - ndotv, 3.0);
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level * fresnel;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
@@ -476,17 +515,46 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
-        float sum = 0.0;
-        const int N = 12;
-        for (int i = 0; i < N; i++) {
-            float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
-            float vv = dot(v, v);
-            float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+        if (gtao_on > 0.0) {
+            // 6-direction x 2-step horizon-angle GTAO estimator (same 12 taps, softer contact shadows,
+            // thickness-weighted to prevent dark silhouette halos on characters).
+            float occ = 0.0;
+            const int DIRS = 6;
+            float inv_r2 = 1.0 / max(radius * radius, 1e-4);
+            for (int d_i = 0; d_i < DIRS; d_i++) {
+                float a = (float(d_i) + noise) * (3.14159265 / float(DIRS));
+                float2 dir2 = float2(cos(a), sin(a));
+                float h_pos = 0.0;
+                float h_neg = 0.0;
+                for (int s_i = 1; s_i <= 2; s_i++) {
+                    float step_px = (float(s_i) - 0.35) * 0.5 * px;
+                    float3 vp = seen(p + int2(round(dir2 * step_px)), size) - c;
+                    float3 vn = seen(p - int2(round(dir2 * step_px)), size) - c;
+                    float vvp = dot(vp, vp);
+                    float vvn = dot(vn, vn);
+                    float wp = saturate(1.0 - vvp * inv_r2);
+                    float wn = saturate(1.0 - vvn * inv_r2);
+                    float sin_p = max(dot(vp, n) - 0.003 * c.z - 0.004, 0.0) / sqrt(vvp + 1e-6);
+                    float sin_n = max(dot(vn, n) - 0.003 * c.z - 0.004, 0.0) / sqrt(vvn + 1e-6);
+                    h_pos = max(h_pos, sin_p * wp);
+                    h_neg = max(h_neg, sin_n * wn);
+                }
+                occ += 0.5 * (h_pos + h_neg);
+            }
+            open = saturate(1.0 - strength * 1.15 * occ / float(DIRS));
+        } else {
+            float sum = 0.0;
+            const int N = 12;
+            for (int i = 0; i < N; i++) {
+                float a = i * 2.399963 + noise * 6.2831853;
+                float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+                float3 v = seen(p + int2(round(o)), size) - c;
+                float vv = dot(v, v);
+                float over = dot(v, n) - 0.004 * c.z - 0.005;
+                sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            }
+            open = saturate(1.0 - strength * 2.0 * sum / N);
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
     }
     float3 found;
     if (constant > 0.0) {
@@ -773,7 +841,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -783,6 +851,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[12] = if gtao_enabled() { 1.0f32 } else { 0.0 }.to_bits();
+    words[13] = temporal_blend().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -790,7 +860,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());

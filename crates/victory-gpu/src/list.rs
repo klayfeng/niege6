@@ -300,6 +300,20 @@ unsafe impl Send for Idle {}
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+/// Separate idle pool for `D3D12_COMMAND_LIST_TYPE_COMPUTE` host lists so
+/// Direct and Compute lists are never mixed across queue types.
+#[cfg(windows)]
+static IDLE_COMPUTE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+
+/// Whether a title command list of `kind` should use a dedicated host Compute
+/// command list (`VICTORY_ASYNC_QUEUE=1` and a live host compute queue).
+#[cfg(windows)]
+pub(super) fn use_compute_list(kind: u32) -> bool {
+    kind == crate::host::two_queues::COMPUTE
+        && crate::host::two_queues::live()
+        && crate::host::host().is_some_and(|h| h.has_compute_queue())
+}
+
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
 /// their preludes and buffers, 12 % of the submitting thread in the first scene,
@@ -320,9 +334,10 @@ fn pools() -> bool {
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
+    let pool = if compute { &IDLE_COMPUTE } else { &IDLE };
     let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
         if let Some(Idle(_, bytes)) = &taken {
             idle.1 -= bytes;
@@ -331,7 +346,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| {
+            if compute {
+                h.new_compute_list().ok().or_else(|| h.new_list().ok())
+            } else {
+                h.new_list().ok()
+            }
+        }),
     }
 }
 
@@ -351,7 +372,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let pool = if host.is_compute() { &IDLE_COMPUTE } else { &IDLE };
+        if pool.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -360,7 +382,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
@@ -400,7 +422,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(use_compute_list(list.kind)) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -477,7 +499,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let kind = unsafe { (*this.cast::<List>()).kind };
+        let Some(fresh) = fresh_list(use_compute_list(kind)) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
@@ -551,7 +576,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let kind = unsafe { (*this.cast::<List>()).kind };
+        let Some(fresh) = fresh_list(use_compute_list(kind)) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
@@ -664,6 +692,23 @@ fn new_list(
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
+    #[cfg(windows)]
+    let host = crate::host::host().filter(|_| !thin).and_then(|h| {
+        let made = if use_compute_list(kind) {
+            h.new_compute_list().or_else(|_| h.new_list())
+        } else {
+            h.new_list()
+        };
+        match made {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host command list");
+                None
+            }
+        }
+    });
+    #[cfg(windows)]
+    let compute_only = host.as_ref().is_some_and(|h| h.is_compute());
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -684,17 +729,12 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host,
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
+            state.set_compute_only(compute_only);
             std::sync::Mutex::new(state)
         },
         #[cfg(windows)]
@@ -767,6 +807,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     with_state(this, |host, state| {
         host.reset();
         state.reset(pipeline);
+        state.set_compute_only(host.is_compute());
     });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
@@ -802,14 +843,21 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
-            let wanted = crate::host::texture_state(b.last as u32);
+            let mut wanted = crate::host::texture_state(b.last as u32);
+            if list.is_compute() {
+                wanted &= crate::host::two_queues::COMPUTE_STATES;
+            }
             let (texture, before) = list.transition(b.first, wanted)?;
+            let mut after = crate::host::legal_state(texture, wanted);
+            if list.is_compute() {
+                after &= crate::host::two_queues::COMPUTE_STATES;
+            }
             Some(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(after),
             })
         }
         1 => Some(Barrier {
@@ -1126,6 +1174,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
+    let state = if list.is_compute() {
+        state & crate::host::two_queues::COMPUTE_STATES
+    } else {
+        state
+    };
     ensure_transition(list, list.transition(resource, state), state);
 }
 
@@ -1136,6 +1189,11 @@ pub(crate) fn ensure_state_copy(
     copy: &std::sync::Arc<crate::resource::HostTexture>,
     state: u32,
 ) {
+    let state = if list.is_compute() {
+        state & crate::host::two_queues::COMPUTE_STATES
+    } else {
+        state
+    };
     ensure_transition(list, list.transition_copy(copy, state), state);
 }
 
@@ -1147,7 +1205,10 @@ fn ensure_transition(
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = transition {
-        let state = crate::host::legal_state(texture, state);
+        let mut state = crate::host::legal_state(texture, state);
+        if list.is_compute() {
+            state &= crate::host::two_queues::COMPUTE_STATES;
+        }
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
@@ -3110,7 +3171,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list(use_compute_list(list.kind)) else {
             return;
         };
         current.close();

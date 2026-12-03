@@ -1,105 +1,200 @@
-//! Four-Stage Lock-Free Frame Pipeline Architecture (`VICTORY_STAGE_PIPELINE=1`).
+//! Lock-free five-stage frame pipeline telemetry aggregator.
 //!
-//! Decouples the monolithic `host.rs` submit loop into four bounded ring-buffered stages:
-//! 1. `CommandDecoder`    — ingests D3D12.X command lists into immutable `FramePacket`s
-//! 2. `ResidencyPlanner`  — reconciles VRAM/RAM budgets & sparse Mip-0 grants
-//! 3. `AsyncPsoCompiler`  — dispatches non-blocking PSO compilation & fallback selection
-//! 4. `PresentPacer`      — coordinates Streamline/Reflex frame pacing & HUD-less present
+//! Tracks real per-stage execution time (microseconds), sample counts, and peak
+//! latency across the five active submission pipeline stages:
+//! 1. [`Stage::Thin`]    — background translation of recorded thin command lists (`list/thin.rs`)
+//! 2. [`Stage::Submit`]  — CPU submission preparation, write-watch & buffer refreshes (`host.rs::submit`)
+//! 3. [`Stage::Send`]    — D3D12 `ExecuteCommandLists` + `Signal` dispatch (`host.rs::send_published`)
+//! 4. [`Stage::Relay`]   — asynchronous post-GPU landing & read-back merge (`host.rs::relay_land`)
+//! 5. [`Stage::Present`] — swap-chain blit & `IDXGISwapChain::Present` (`host.rs::present_planes`)
+//!
+//! Controlled by `VICTORY_STAGE_PIPELINE` (enabled by default; set `"0"` to silence).
 
-#![allow(dead_code)]
-
-use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
 
-/// Whether 4-stage pipeline telemetry/routing is enabled (`VICTORY_STAGE_PIPELINE=1`).
+/// Total number of tracked submission pipeline stages.
+pub const STAGE_COUNT: usize = 5;
+
+/// Human-readable labels matching [`Stage`] discriminants.
+pub const STAGE_NAMES: [&str; STAGE_COUNT] = ["thin", "submit", "send", "relay", "present"];
+
+/// Whether five-stage pipeline telemetry collection & periodic logging are
+/// enabled (`VICTORY_STAGE_PIPELINE`, on by default unless set to `"0"`).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE_PIPELINE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE_PIPELINE").is_none_or(|v| v != "0"))
 }
 
+/// Real execution stages of the Niege6 submission pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StageKind {
-    CommandDecoder = 0,
-    ResidencyPlanner = 1,
-    AsyncPsoCompiler = 2,
-    PresentPacer = 3,
+#[repr(usize)]
+pub enum Stage {
+    Thin = 0,
+    Submit = 1,
+    Send = 2,
+    Relay = 3,
+    Present = 4,
 }
 
-/// Immutable frame submission packet passed between pipeline stages.
-#[derive(Clone, Debug)]
-pub struct FramePacket {
-    pub frame_id: u64,
-    pub list_count: u32,
-    pub draw_count: u32,
-    pub vram_pressured: bool,
-    pub missing_psos: u32,
+impl Stage {
+    /// All stages in pipeline order.
+    pub const ALL: [Stage; STAGE_COUNT] = [
+        Stage::Thin,
+        Stage::Submit,
+        Stage::Send,
+        Stage::Relay,
+        Stage::Present,
+    ];
+
+    /// Short stage identifier used in periodic frame logs.
+    pub const fn name(self) -> &'static str {
+        STAGE_NAMES[self as usize]
+    }
 }
 
-/// Bounded SPSC/MPMC stage queue with backpressure and drop-free handoff.
-pub struct StageQueue<T> {
-    cap: usize,
-    inner: Mutex<VecDeque<T>>,
-    not_empty: Condvar,
-    not_full: Condvar,
+/// Point-in-time snapshot of [`PipelineStageStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageSnapshot {
+    pub total_us: [u64; STAGE_COUNT],
+    pub samples: [u64; STAGE_COUNT],
+    pub max_us: [u64; STAGE_COUNT],
 }
 
-impl<T> StageQueue<T> {
-    pub fn new(cap: usize) -> Self {
-        Self {
-            cap: cap.max(1),
-            inner: Mutex::new(VecDeque::with_capacity(cap.max(1))),
-            not_empty: Condvar::new(),
-            not_full: Condvar::new(),
+impl StageSnapshot {
+    /// Returns `true` if at least one stage recorded a sample in this window.
+    pub fn any(&self) -> bool {
+        self.samples.iter().any(|&n| n > 0)
+    }
+
+    /// Mean duration in microseconds for `stage` (0 if no samples).
+    pub fn avg_us(&self, stage: Stage) -> u64 {
+        let i = stage as usize;
+        let n = self.samples[i];
+        if n == 0 { 0 } else { self.total_us[i] / n }
+    }
+
+    /// Accumulated time for `stage` normalized to milliseconds per frame.
+    pub fn per_frame_ms(&self, stage: Stage, frames: f64) -> f64 {
+        if frames <= 0.0 {
+            return 0.0;
         }
+        self.total_us[stage as usize] as f64 / (frames * 1e3)
     }
 
-    pub fn try_push(&self, item: T) -> Result<(), T> {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= self.cap {
-            return Err(item);
+    /// Formats a single compact summary line for the periodic frame log, or
+    /// `None` if no samples were recorded.
+    pub fn format_summary(&self, frames: f64) -> Option<String> {
+        if !self.any() {
+            return None;
         }
-        q.push_back(item);
-        self.not_empty.notify_one();
-        Ok(())
-    }
-
-    pub fn try_pop(&self) -> Option<T> {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let item = q.pop_front()?;
-        self.not_full.notify_one();
-        Some(item)
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let mut parts = Vec::with_capacity(STAGE_COUNT);
+        for stage in Stage::ALL {
+            let i = stage as usize;
+            let n = self.samples[i];
+            if n == 0 {
+                parts.push(format!("{} 0", stage.name()));
+            } else {
+                parts.push(format!(
+                    "{} {:.2} ms/f ({}x, avg {} us, max {} us)",
+                    stage.name(),
+                    self.per_frame_ms(stage, frames),
+                    n,
+                    self.avg_us(stage),
+                    self.max_us[i],
+                ));
+            }
+        }
+        Some(format!("pipeline stages: {}", parts.join(" | ")))
     }
 }
 
-/// Per-stage accumulated execution time (microseconds) and packet counts.
-pub struct StageMetrics {
-    pub total_us: [AtomicU64; 4],
-    pub packets: [AtomicU64; 4],
+/// Lock-free atomic metrics aggregator for all five pipeline stages.
+pub struct PipelineStageStats {
+    total_us: [AtomicU64; STAGE_COUNT],
+    samples: [AtomicU64; STAGE_COUNT],
+    max_us: [AtomicU64; STAGE_COUNT],
 }
 
-impl StageMetrics {
+impl Default for PipelineStageStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PipelineStageStats {
+    /// Creates a zero-initialized lock-free aggregator.
     pub const fn new() -> Self {
         Self {
-            total_us: [const { AtomicU64::new(0) }; 4],
-            packets: [const { AtomicU64::new(0) }; 4],
+            total_us: [const { AtomicU64::new(0) }; STAGE_COUNT],
+            samples: [const { AtomicU64::new(0) }; STAGE_COUNT],
+            max_us: [const { AtomicU64::new(0) }; STAGE_COUNT],
         }
     }
 
-    pub fn record(&self, stage: StageKind, us: u64) {
+    /// Records a single stage duration in microseconds using lock-free relaxed atomics.
+    #[inline]
+    pub fn record(&self, stage: Stage, us: u64) {
         let i = stage as usize;
         self.total_us[i].fetch_add(us, Ordering::Relaxed);
-        self.packets[i].fetch_add(1, Ordering::Relaxed);
+        self.samples[i].fetch_add(1, Ordering::Relaxed);
+        self.max_us[i].fetch_max(us, Ordering::Relaxed);
     }
 
-    pub fn avg_us(&self, stage: StageKind) -> u64 {
+    /// Mean duration in microseconds for `stage` since the last reset.
+    pub fn avg_us(&self, stage: Stage) -> u64 {
         let i = stage as usize;
-        let n = self.packets[i].load(Ordering::Relaxed);
+        let n = self.samples[i].load(Ordering::Relaxed);
         if n == 0 { 0 } else { self.total_us[i].load(Ordering::Relaxed) / n }
+    }
+
+    /// Non-destructively reads the current counters.
+    pub fn peek(&self) -> StageSnapshot {
+        StageSnapshot {
+            total_us: std::array::from_fn(|i| self.total_us[i].load(Ordering::Relaxed)),
+            samples: std::array::from_fn(|i| self.samples[i].load(Ordering::Relaxed)),
+            max_us: std::array::from_fn(|i| self.max_us[i].load(Ordering::Relaxed)),
+        }
+    }
+
+    /// Atomically swaps all counters back to zero and returns the captured window.
+    pub fn snapshot_and_reset(&self) -> StageSnapshot {
+        StageSnapshot {
+            total_us: std::array::from_fn(|i| self.total_us[i].swap(0, Ordering::Relaxed)),
+            samples: std::array::from_fn(|i| self.samples[i].swap(0, Ordering::Relaxed)),
+            max_us: std::array::from_fn(|i| self.max_us[i].swap(0, Ordering::Relaxed)),
+        }
+    }
+}
+
+static GLOBAL: PipelineStageStats = PipelineStageStats::new();
+
+/// Returns the process-wide lock-free stage telemetry aggregator.
+pub fn global() -> &'static PipelineStageStats {
+    &GLOBAL
+}
+
+/// Records `us` microseconds for `stage` in the global aggregator when enabled.
+#[inline]
+pub fn record(stage: Stage, us: u64) {
+    if enabled() {
+        GLOBAL.record(stage, us);
+    }
+}
+
+/// Captures and resets the global stage metrics window.
+pub fn take_snapshot() -> StageSnapshot {
+    GLOBAL.snapshot_and_reset()
+}
+
+/// Emits the periodic five-stage summary line into the frame log and resets the window.
+pub fn log_line(frames: f64) {
+    if !enabled() {
+        return;
+    }
+    let snap = GLOBAL.snapshot_and_reset();
+    if let Some(line) = snap.format_summary(frames) {
+        tracing::info!("{line}");
     }
 }
 
@@ -108,25 +203,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stage_queue_enforces_backpressure_and_fifo_order() {
-        let q = StageQueue::new(2);
-        let p1 = FramePacket { frame_id: 1, list_count: 4, draw_count: 100, vram_pressured: false, missing_psos: 0 };
-        let p2 = FramePacket { frame_id: 2, list_count: 5, draw_count: 120, vram_pressured: true, missing_psos: 1 };
-        let p3 = FramePacket { frame_id: 3, list_count: 6, draw_count: 140, vram_pressured: false, missing_psos: 0 };
-        assert!(q.try_push(p1).is_ok());
-        assert!(q.try_push(p2).is_ok());
-        assert!(q.try_push(p3).is_err());
-        assert_eq!(q.try_pop().unwrap().frame_id, 1);
-        assert_eq!(q.try_pop().unwrap().frame_id, 2);
-        assert!(q.try_pop().is_none());
+    fn stats_record_avg_max_and_reset() {
+        let stats = PipelineStageStats::new();
+        assert!(!stats.peek().any());
+        stats.record(Stage::Thin, 200);
+        stats.record(Stage::Thin, 600);
+        stats.record(Stage::Submit, 1500);
+        stats.record(Stage::Send, 300);
+        stats.record(Stage::Relay, 450);
+        stats.record(Stage::Present, 100);
+
+        assert_eq!(stats.avg_us(Stage::Thin), 400);
+        assert_eq!(stats.avg_us(Stage::Submit), 1500);
+        let peeked = stats.peek();
+        assert!(peeked.any());
+        assert_eq!(peeked.samples, [2, 1, 1, 1, 1]);
+        assert_eq!(peeked.max_us, [600, 1500, 300, 450, 100]);
+
+        let taken = stats.snapshot_and_reset();
+        assert_eq!(taken, peeked);
+        assert!(!stats.peek().any());
+        assert_eq!(stats.avg_us(Stage::Thin), 0);
+
+        let line = taken.format_summary(10.0).expect("non-empty summary");
+        for label in STAGE_NAMES {
+            assert!(line.contains(label), "summary missing stage {label}: {line}");
+        }
+        assert!(stats.peek().format_summary(10.0).is_none());
     }
 
     #[test]
-    fn stage_metrics_tracks_per_stage_averages() {
-        let m = StageMetrics::new();
-        m.record(StageKind::CommandDecoder, 400);
-        m.record(StageKind::CommandDecoder, 600);
-        assert_eq!(m.avg_us(StageKind::CommandDecoder), 500);
-        assert_eq!(m.avg_us(StageKind::PresentPacer), 0);
+    fn stats_concurrent_lock_free_updates_are_exact() {
+        let stats = PipelineStageStats::new();
+        std::thread::scope(|s| {
+            for stage in Stage::ALL {
+                s.spawn(|| {
+                    for i in 1..=200u64 {
+                        stats.record(stage, i);
+                    }
+                });
+            }
+        });
+        let snap = stats.snapshot_and_reset();
+        for stage in Stage::ALL {
+            let idx = stage as usize;
+            assert_eq!(snap.samples[idx], 200);
+            assert_eq!(snap.total_us[idx], 200 * 201 / 2);
+            assert_eq!(snap.max_us[idx], 200);
+        }
     }
 }

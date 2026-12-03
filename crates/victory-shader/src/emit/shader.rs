@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Cast, Md, Module, Ty, V, pred};
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -39,6 +39,21 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Sparse title static slot capacity covered by [`slot_remap`] (`VICTORY_SLOT_REMAP=1`):
+/// 1,048,576 entries (4 MiB GPU indirection table). Dynamic slots carry a `+SLOT_REMAP_COUNT`
+/// tag so shaders bypass the indirection table cleanly and index the upper half of
+/// [`SLOT_STRIDES`] without colliding with title static slots.
+pub const SLOT_REMAP_COUNT: u32 = 1 << 20;
+/// Byte offset of the 4 MiB [`slot_remap`] indirection table appended to the
+/// [`SLOT_TABLE_STRIDES`] upload buffer (immediately after the 8 MiB stride table).
+pub const SLOT_REMAP_BYTE_OFFSET: u32 = SLOT_STRIDES_COUNT * 4;
+
+/// Compact 4-byte page directory bit layout (`VICTORY_COMPACT_PAGE_DIR=1`):
+/// bits `[11:0]` = copy index (`1..=4095`, 0 = unmapped), bit `12` = read-only,
+/// bits `[31:13]` = 19-bit `64 KiB` page-block offset (covers 32 GiB per buffer).
+pub const COMPACT_PAGE_COPY_MASK: u32 = 0x0FFF;
+pub const COMPACT_PAGE_READ_ONLY: u32 = 1 << 12;
+pub const COMPACT_PAGE_OFFSET_SHIFT: u32 = 13;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -198,6 +213,26 @@ pub fn raw_views() -> u32 {
         return first;
     }
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`slot_remap`] for a test's thread alone.
+    pub(crate) static SLOT_REMAP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SLOT_REMAP=1` (off by default): translate sparse title static view
+/// slots (`0..SLOT_REMAP_COUNT`) through the 4 MiB GPU indirection table stored
+/// in the [`SLOT_TABLE_STRIDES`] buffer at [`SLOT_REMAP_BYTE_OFFSET`], while
+/// dynamic slots tagged with `+SLOT_REMAP_COUNT` index the host heap directly.
+/// Part of the translation: [`super::translation_fingerprint`] keys on it.
+pub fn slot_remap() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SLOT_REMAP_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_REMAP").is_some_and(|v| v == "1"))
 }
 
 pub(crate) struct Shader {
@@ -489,6 +524,40 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        // When `VICTORY_SLOT_REMAP=1`, translate sparse title static view slots
+        // (`< SLOT_REMAP_COUNT`) through the 4 MiB GPU remap table appended to
+        // `SLOT_TABLE_STRIDES`, while dynamic slots (`>= SLOT_REMAP_COUNT`) strip
+        // their tag and index the host heap directly. Default 0 keeps the exact
+        // original path.
+        let index = if !sampler && !bounded && slot_remap() {
+            let i32t = self.t.i32;
+            let k_1m = self.m.i32(SLOT_REMAP_COUNT);
+            let k_zero = self.m.i32(0);
+            let k_two = self.m.i32(2);
+            let k_base = self.m.i32(SLOT_REMAP_BYTE_OFFSET);
+            let is_direct = self.m.cmp(block, pred::IUGE, index, k_1m);
+            let direct_slot = self.m.bin(block, Bin::Sub, index, k_1m);
+            let lookup_idx = self.m.select(block, is_direct, k_zero, index);
+            let rel_byte = self.m.bin(block, Bin::Shl, lookup_idx, k_two);
+            let byte_off = self.m.bin(block, Bin::Add, k_base, rel_byte);
+            let srv = self.root_srv_handle(SLOT_TABLE_STRIDES);
+            let iu = self.m.undef(i32t);
+            let mask = self.m.i8(1);
+            let align = self.m.i32(4);
+            let loaded = self.op(
+                block,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.t.res_ret,
+                139,
+                &[srv, byte_off, iu, mask, align],
+            );
+            let f = self.m.extract(block, loaded, 0);
+            let remapped = self.m.cast(block, Cast::Bitcast, f, i32t);
+            self.m.select(block, is_direct, direct_slot, remapped)
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
