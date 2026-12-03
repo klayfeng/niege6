@@ -3992,10 +3992,14 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     if written.is_empty() {
         return None;
     }
-    // Destinations of copies at their place, if a step reads them.
+    // Destinations of earlier copies at their place whose bytes are not in
+    // title memory until landing; only subsequent steps reading them wait.
     let mut placed: Vec<(usize, usize)> = Vec::new();
     for list in runs {
         for step in &list.deferred().copies {
+            if !placed.is_empty() && place::read_after(step, &placed) {
+                return Some(WHY_READ);
+            }
             match step {
                 &Step::Copy(dst, src, len) => {
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
@@ -4044,8 +4048,14 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                 }
                 Step::Run(_) => return Some(WHY_RUN),
                 Step::Placed(p) => match p.waits(written) {
-                    place::Waits::No => {}
-                    place::Waits::ForReaders => placed.push((p.dst, p.dst + p.len)),
+                    place::Waits::No => {
+                        if !placed.is_empty() && touches(&placed, p.src, p.src + p.len) {
+                            join_ranges(&mut placed, [(p.dst, p.dst + p.len)]);
+                        }
+                    }
+                    place::Waits::ForReaders => {
+                        join_ranges(&mut placed, [(p.dst, p.dst + p.len)]);
+                    }
                     place::Waits::Yes => {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
@@ -4059,7 +4069,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
             }
         }
     }
-    (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
+    None
 }
 
 /// With flights in the air, after the submission's write-watch asking:

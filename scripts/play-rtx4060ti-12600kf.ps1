@@ -165,11 +165,13 @@ $tuned = @{
     VICTORY_CARD_STEPS_INPLACE   = '1'
     # Disable CARD_AWAKE dummy 500Hz GPU keep-alive dispatches (measured -1.6 fps on RTX 40-series)
     VICTORY_CARD_AWAKE           = '0'
-    # Batch 2 GPU barrier folding & CPU descriptor/table overhead cuts
+    # Batch 2/2.5 GPU barrier folding, tightened lazy compares & CPU descriptor/table overhead cuts
     VICTORY_UAV_FOLD             = '1'
     VICTORY_WAIT_SHARE           = '1'
     VICTORY_QUIET_WAITS          = '1'
     VICTORY_LAZY_COMPARE_MB      = '64'
+    VICTORY_LAZY_HOT             = '16'
+    VICTORY_LAZY_SWEEP           = '32'
     VICTORY_LAZY_NARROW          = '1'
     VICTORY_CARD_ALL             = '1'
     VICTORY_DUE_INDEX            = '1'
@@ -192,10 +194,11 @@ $tuned = @{
     VICTORY_ZERO_SHADOW          = $zsOn
     VICTORY_WC_BAR               = $wcBarOn
     VICTORY_WC_BAR_MIN_KB        = '256'
-    # 6b. GPU-bound throughput wins (now that Zero-Shadow 185MB cleared CPU bottleneck to ~21 ms):
-    #     - VICTORY_SEND_BAR=1: route drawing-queue upload copies over 16GB ReBAR (~5 ms pure GPU saved)
+    # 6b. Upload & indirect batching:
+    #     - VICTORY_SEND_BAR=0 when constants are in local GDDR6 (avoids 31 MB + 194k scattered
+    #       CPU writes stalling the submitting thread over PCIe 4.0 x8 BAR1; enabled only with -PortConstants)
     #     - VICTORY_INDIRECT_MERGE=1: batch consecutive identical ExecuteIndirect draws on dense scenes
-    VICTORY_SEND_BAR             = $zsOn
+    VICTORY_SEND_BAR             = $portConstOn
     VICTORY_SCRATCH_CARD         = $zsOn
     VICTORY_ALIAS_DIRECT         = '1'
     VICTORY_VRAM_RESERVE         = '1'

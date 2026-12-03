@@ -130,12 +130,12 @@ fn placed_reads() -> bool {
 /// Left as it is, and refused as before: a fill that reads more than the copy wrote, one
 /// whose memory cannot be given bytes on the card, and one with a buffer copy between the
 /// copy at its place and itself that writes what either of them reads.
-fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
+fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)], count: bool) -> usize {
     let placed: Vec<(usize, (usize, usize), usize)> = does
         .iter()
         .enumerate()
         .filter_map(|(i, d)| match *d {
-            Does::Placed { dst, src, len } => Some((i, (dst, dst + len), src)),
+            Does::Placed { dst, src, len, .. } => Some((i, (dst, dst + len), src)),
             _ => None,
         })
         .collect();
@@ -173,7 +173,7 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
             moved += 1;
         }
     }
-    if moved > 0 {
+    if count && moved > 0 {
         DONE[4].fetch_add(moved as u64, Ordering::Relaxed);
     }
     moved
@@ -183,29 +183,43 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
 /// refused all the same.
 const PLACED_READER: &str = "a step other than a fill done on the card reads what a copy at its place writes";
 
-/// Whether a step reads the destination of a copy at its place whose source or destination
-/// flights may write: title memory does not hold that copy's bytes until they have landed
-/// (`place::Placed`), so a texture, expanded vertices, a buffer copy or a fill that reads them
-/// there reads what was there before. Without [`read_behind_placed`] the fills behind the copy
-/// had the submission refused, and it waited; with them out of the way nothing did.
-/// Seen as one character's skin drawn as coloured noise for some seconds in an early scene (runs
-/// d1 and rel2b of 2026-11-27, not in v5q and v6q with the same switches).
-fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
-    does.iter().enumerate().any(|(p, d)| {
-        let Does::Placed { dst, src, len } = *d else {
-            return false;
+/// Whether a subsequent step (`i > p`) reads on the CPU the destination of a
+/// copy at its place whose bytes are not in title memory until landing
+/// (`place::Placed`), returning the conflicting `(placed, reader)` indices.
+///
+/// Steps ahead of `p` (`i < p`) run before `p` overwrites its destination, so
+/// reading pre-copy bytes matches console order; GPU-to-GPU placed copies
+/// (`from_cpu: false`) read on the card behind `p`, never from title memory.
+fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let mut unlanded: Vec<(usize, (usize, usize))> = Vec::new();
+    for (i, d) in does.iter().enumerate() {
+        let find_hit = |range: (usize, usize)| -> Option<usize> {
+            unlanded.iter().find_map(|&(p, to)| meet(range, to).then_some(p))
         };
-        if !touches(written, src, src + len) && !touches(written, dst, dst + len) {
-            return false;
+        match *d {
+            Does::Placed { dst, src, len, from_cpu } => {
+                let src_hit = find_hit((src, src + len));
+                if from_cpu && let Some(p) = src_hit {
+                    return Some((p, i));
+                }
+                if src_hit.is_some() || touches(written, src, src + len) || touches(written, dst, dst + len) {
+                    unlanded.push((i, (dst, dst + len)));
+                }
+            }
+            Does::Read { from, to, .. } => {
+                if let Some(p) = find_hit((from, to)) {
+                    return Some((p, i));
+                }
+            }
+            Does::Copy { src, len, .. } | Does::Fill { src, len, .. } => {
+                if let Some(p) = find_hit((src, src + len)) {
+                    return Some((p, i));
+                }
+            }
+            _ => {}
         }
-        let to = (dst, dst + len);
-        does.iter().enumerate().any(|(i, r)| match *r {
-            Does::Read { from, to: end, .. } => meet((from, end), to),
-            Does::Copy { src, len: n, .. } | Does::Fill { src, len: n, .. } => meet((src, src + n), to),
-            Does::Placed { src, len: n, .. } => i != p && meet((src, src + n), to),
-            _ => false,
-        })
-    })
+    }
+    None
 }
 
 /// Why [`plan`] refuses for [`place`].
@@ -408,8 +422,9 @@ enum Does {
     Read { from: usize, to: usize, asked: bool },
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
-    /// A copy that its list does on the card ([`place`]).
-    Placed { dst: usize, src: usize, len: usize },
+    /// A copy that its list does on the card ([`place`]); `from_cpu` is true
+    /// when it reads its source from title memory on the CPU into upload memory.
+    Placed { dst: usize, src: usize, len: usize, from_cpu: bool },
     /// Anything, anywhere.
     Run,
 }
@@ -512,7 +527,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // behind it that read or write its bytes.
     if has_placed {
         for (p, d) in does.iter().enumerate() {
-            if let Does::Placed { dst, src, len } = *d
+            if let Does::Placed { dst, src, len, .. } = *d
                 && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
             {
                 let (to, from) = ((dst, dst + len), (src, src + len));
@@ -708,7 +723,7 @@ fn does_and_fills(
                     to: *at + *len,
                 },
                 Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len, from_cpu: p.from_cpu() },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
@@ -738,13 +753,20 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().blocking().clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (mut does, steps) = does_of(&written, runs);
+    let by_source = placed_reads() && read_behind_placed(&mut does, &written, false) > 0;
+    let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
+    if by_source && let Some((placed, reader)) = placed_read_on_cpu(&does, &written) {
+        let cut = place(placed)? + 1;
+        if place(reader)? >= cut {
+            return Some(cut);
+        }
+    }
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
     }
     let (placed, reader) = behind?;
-    let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
     let cut = place(placed)? + 1;
     (place(reader)? >= cut).then_some(cut)
 }
@@ -998,8 +1020,8 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], later: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (mut does, steps, mut dests) = does_and_fills(written, runs, true);
-        let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
-        if by_source && placed_read_on_cpu(&does, written) {
+        let by_source = placed_reads() && read_behind_placed(&mut does, written, true) > 0;
+        if by_source && placed_read_on_cpu(&does, written).is_some() {
             return Err(PLACED_READER);
         }
         let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
@@ -1501,7 +1523,7 @@ mod tests {
     /// bytes behind it, not of what did ahead of it.
     #[test]
     fn copies_at_their_place_stand_in_the_way_of_what_is_behind_them() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64, from_cpu: false };
         let behind = |does: &[Does]| {
             let mut found = None;
             let refused = plan(does, 2, true, &mut found);
@@ -1598,39 +1620,57 @@ mod tests {
     #[test]
     fn a_fill_behind_a_copy_at_its_place_reads_where_the_copy_does() {
         let fill = |src| Does::Fill { src, len: 0x100, asked: true, to: true };
+        let placed = |dst, src, len| Does::Placed { dst, src, len, from_cpu: false };
         let mut does = vec![
             fill(0x1000),
-            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
+            placed(0x1000, 0x9000, 0x200),
             fill(0x1080),
             fill(0x1180),
         ];
         // Ahead of the copy: as it was. Behind it and inside: from the source. Partly outside: as it was.
-        assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)]), 1);
+        assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)], true), 1);
         assert!(matches!(does[0], Does::Fill { src: 0x1000, .. }));
         assert!(matches!(does[2], Does::Fill { src: 0x9080, .. }));
         assert!(matches!(does[3], Does::Fill { src: 0x1180, .. }));
         // The one partly outside is still in the copy's way; without it nothing is.
+        assert_eq!(placed_read_on_cpu(&does, &[(0x1000, 0x1200)]), Some((1, 3)));
         assert_eq!(plan(&does, 2, true, &mut None), Err(BEHIND_PLACED));
         does.pop();
+        // Earlier fill (index 0 < placed index 1) reads pre-copy bytes: never a CPU hazard.
+        assert_eq!(placed_read_on_cpu(&does, &[(0x1000, 0x1200)]), None);
         assert!(plan(&does, 2, true, &mut None).is_ok());
         // A buffer copy between them that writes what the fill reads: left alone.
         let mut does = vec![
-            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
+            placed(0x1000, 0x9000, 0x200),
             Does::Copy { dst: 0x1040, src: 0x5000, len: 0x80, asked: false },
             fill(0x1080),
         ];
-        assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)]), 0);
+        assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)], true), 0);
         // Nothing in the air writes any of it: the CPU's fill is right.
-        let mut does = vec![Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 }, Does::Fill { src: 0x1080, len: 0x100, asked: false, to: true }];
-        assert_eq!(read_behind_placed(&mut does, &[(0x4000, 0x5000)]), 0);
-        // Two copies in a row: the bytes are followed back through both.
+        let mut does = vec![placed(0x1000, 0x9000, 0x200), Does::Fill { src: 0x1080, len: 0x100, asked: false, to: true }];
+        assert_eq!(read_behind_placed(&mut does, &[(0x4000, 0x5000)], true), 0);
+        // Two GPU-to-GPU copies in a row: the bytes are followed back through both and
+        // the chained GPU copy is not treated as a CPU read.
         let mut does = vec![
-            Does::Placed { dst: 0x9000, src: 0x7000, len: 0x200 },
-            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
+            placed(0x9000, 0x7000, 0x200),
+            placed(0x1000, 0x9000, 0x200),
             fill(0x1080),
         ];
-        assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)]), 1);
+        assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)], true), 1);
         assert!(matches!(does[2], Does::Fill { src: 0x7080, .. }));
+        assert_eq!(placed_read_on_cpu(&does, &[(0x1000, 0x1200)]), None);
+        // Genuine CPU reader behind a placed copy (or behind a transitive GPU chain) IS caught.
+        let chain_cpu = vec![
+            placed(0x9000, 0x7000, 0x200),
+            placed(0x1000, 0x9000, 0x200),
+            Does::Read { from: 0x1080, to: 0x1100, asked: false },
+        ];
+        assert_eq!(placed_read_on_cpu(&chain_cpu, &[(0x7000, 0x7200)]), Some((1, 2)));
+        let upload_placed = vec![
+            placed(0x9000, 0x7000, 0x200),
+            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200, from_cpu: true },
+        ];
+        assert_eq!(placed_read_on_cpu(&upload_placed, &[(0x7000, 0x7200)]), Some((0, 1)));
     }
 
     #[test]

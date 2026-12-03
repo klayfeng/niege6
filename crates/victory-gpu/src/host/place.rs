@@ -62,6 +62,11 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Whether this copy reads its source on the CPU at submission into upload memory.
+    pub(super) fn from_cpu(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
@@ -109,22 +114,20 @@ pub(super) enum Waits {
     Yes,
 }
 
-/// Whether a step of `runs` reads one of `ranges` on the CPU.
-pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
-    join_ranges(&mut ranges, []);
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
-            Step::Texture(staging) => {
-                let (at, len) = staging.memory();
-                touches(&ranges, at, at + len)
-            }
-            &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
-            Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
-            Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
-            _ => false,
-        })
-    })
+/// Whether `step` reads one of `ranges` on the CPU (for destinations of earlier
+/// copies at their place whose bytes are not in title memory until they land).
+pub(super) fn read_after(step: &Step, ranges: &[(usize, usize)]) -> bool {
+    match step {
+        &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(ranges, src, src + len),
+        Step::Texture(staging) => {
+            let (at, len) = staging.memory();
+            touches(ranges, at, at + len)
+        }
+        &Step::Plane((at, len), _) => touches(ranges, at, at.saturating_add(len)),
+        Step::Host(_, (from, to)) => touches(ranges, *from, *to),
+        Step::Placed(p) => p.from.is_some() && touches(ranges, p.src, p.src + p.len),
+        _ => false,
+    }
 }
 
 /// Everything recorded so far is done, and seen, before what follows.
